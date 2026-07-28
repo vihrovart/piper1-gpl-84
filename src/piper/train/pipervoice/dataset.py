@@ -1,0 +1,137 @@
+"""piperVoice data module with deterministic explicit-manifest handling."""
+
+import csv
+import json
+import multiprocessing
+from pathlib import Path
+from typing import Optional, Union
+
+from concurrent.futures import ProcessPoolExecutor, as_completed
+
+from piper.config import PiperConfig
+from piper.phoneme_ids import DEFAULT_PHONEME_ID_MAP
+from piper.train.vits.dataset import CachedUtterance, DatasetType, UtteranceCollate, VitsDataModule, VitsDataset
+from torch.utils.data import DataLoader, Dataset, random_split
+
+from .preparation import initialize_worker, process_utterance, stable_cache_id
+
+
+class PiperVoiceVitsDataModule(VitsDataModule):
+    """Upstream data module extended with piperVoice deterministic splits."""
+
+    def __init__(
+        self,
+        *args,
+        validation_csv_path: Optional[Union[str, Path]] = None,
+        test_csv_path: Optional[Union[str, Path]] = None,
+        prepare_workers: int = 1,
+        **kwargs,
+    ) -> None:
+        """Accept piperVoice manifest settings while retaining upstream behavior."""
+        super().__init__(*args, **kwargs)
+        self.prepare_data_per_node = False
+        self.validation_csv_path = (
+            Path(validation_csv_path) if validation_csv_path is not None else None
+        )
+        self.test_csv_path = Path(test_csv_path) if test_csv_path is not None else None
+        self.prepare_workers = prepare_workers
+        if self.test_csv_path is not None and self.validation_csv_path is None:
+            raise ValueError("test_csv_path requires validation_csv_path")
+
+    def prepare_data(self) -> None:
+        """Prepare each explicit split with order-independent cache identifiers."""
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        if self.phonemes_path is None:
+            phoneme_id_map = DEFAULT_PHONEME_ID_MAP
+            if self.phoneme_type.value == "pinyin":
+                from piper.phonemize_chinese import PHONEME_TO_ID
+
+                phoneme_id_map = PHONEME_TO_ID
+        else:
+            with open(self.phonemes_path, "r", encoding="utf-8") as phonemes_file:
+                phoneme_id_map = json.load(phonemes_file)
+        for phoneme, ids in list(phoneme_id_map.items()):
+            if not isinstance(ids, list):
+                phoneme_id_map[phoneme] = [ids]
+        self.piper_config = PiperConfig(
+            num_symbols=self.num_symbols,
+            num_speakers=self.num_speakers,
+            sample_rate=self.sample_rate,
+            espeak_voice=self.espeak_voice,
+            phoneme_id_map=phoneme_id_map,
+            phoneme_type=self.phoneme_type,
+            piper_version="1.6.0",
+            vowel_clusters=self.vowel_clusters,
+        )
+        manifests = [self.csv_path]
+        if self.validation_csv_path is not None:
+            manifests.append(self.validation_csv_path)
+        if self.test_csv_path is not None:
+            manifests.append(self.test_csv_path)
+        speaker_ids = {}
+        if self.is_multispeaker:
+            for manifest in manifests:
+                with open(manifest, "r", encoding="utf-8") as csv_file:
+                    for row in csv.reader(csv_file, delimiter="|"):
+                        speaker_ids.setdefault(row[1], len(speaker_ids))
+            self.piper_config.speaker_id_map = speaker_ids
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(json.dumps(self.piper_config.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+
+        tasks = []
+        seen = set()
+        for manifest in manifests:
+            with open(manifest, "r", encoding="utf-8") as csv_file:
+                for row in csv.reader(csv_file, delimiter="|"):
+                    speaker_id = speaker_ids.get(row[1]) if self.is_multispeaker else None
+                    text = row[-2] if self.dataset_type == DatasetType.PHONEME_IDS else row[-1]
+                    cache_id = stable_cache_id(row[0], text, speaker_id)
+                    if cache_id in seen:
+                        continue
+                    seen.add(cache_id)
+                    tasks.append((self.cache_dir, self.audio_dir, self.dataset_type, self.espeak_voice, self.sample_rate, self.trim_silence, self.keep_seconds_before_silence, self.keep_seconds_after_silence, self.filter_length, self.hop_length, self.win_length, phoneme_id_map, row, speaker_id, self.phoneme_type, self.vowel_clusters))
+        if self.prepare_workers > 1:
+            context = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(max_workers=self.prepare_workers, mp_context=context, initializer=initialize_worker) as executor:
+                for future in as_completed([executor.submit(process_utterance, task) for task in tasks]):
+                    future.result()
+        else:
+            for task in tasks:
+                process_utterance(task)
+
+    def setup(self, stage: str | None = None) -> None:
+        """Load deterministic split datasets from the shared prepared cache."""
+        if self.piper_config is None:
+            self.piper_config = PiperConfig.from_dict(json.loads(self.config_path.read_text(encoding="utf-8")))
+        assert self.piper_config is not None
+
+        def load_manifest(manifest: Path) -> VitsDataset:
+            utterances = []
+            for row in csv.reader(manifest.read_text(encoding="utf-8").splitlines(), delimiter="|"):
+                speaker_id = self.piper_config.speaker_id_map.get(row[1]) if self.is_multispeaker else None
+                text = row[-2] if self.dataset_type == DatasetType.PHONEME_IDS else row[-1]
+                cache_id = stable_cache_id(row[0], text, speaker_id)
+                paths = (self.cache_dir / f"{cache_id}.phonemes.pt", self.cache_dir / f"{cache_id}.audio.pt", self.cache_dir / f"{cache_id}.spec.pt")
+                if all(path.exists() for path in paths):
+                    text_path = self.cache_dir / f"{cache_id}.txt"
+                    utterances.append(CachedUtterance(*paths, text_path.read_text(encoding="utf-8") if text_path.exists() else None, speaker_id))
+            return VitsDataset(utterances)
+
+        if self.validation_csv_path is None:
+            full_dataset = load_manifest(self.csv_path)
+            validation_size = int(len(full_dataset) * self.validation_split)
+            train_size = len(full_dataset) - validation_size - self.num_test_examples
+            self.train_dataset, self.test_dataset, self.val_dataset = random_split(
+                full_dataset, [train_size, self.num_test_examples, validation_size]
+            )
+        else:
+            self.train_dataset = load_manifest(self.csv_path)
+            self.val_dataset = load_manifest(self.validation_csv_path)
+            self.test_dataset = load_manifest(self.test_csv_path) if self.test_csv_path else VitsDataset([])
+
+    def _make_dataloader(self, dataset: Dataset, shuffle: bool = False, drop_last: bool = False) -> DataLoader:
+        """Use upstream batching with piperVoice train shuffle semantics."""
+        kwargs = {"collate_fn": UtteranceCollate(self.is_multispeaker, self.segment_size), "batch_size": self.batch_size, "num_workers": self.num_workers, "shuffle": shuffle, "drop_last": drop_last, "pin_memory": True}
+        if self.num_workers > 0:
+            kwargs.update({"persistent_workers": True, "prefetch_factor": 4})
+        return DataLoader(dataset, **kwargs)

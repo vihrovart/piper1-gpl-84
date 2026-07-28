@@ -107,6 +107,7 @@ setup(
         "piper.tashkeel",
         "piper.hebrew",
         "piper.train",
+        "piper.train.pipervoice",
         "piper.train.vits",
         "piper.train.vits.monotonic_align",
     ],
