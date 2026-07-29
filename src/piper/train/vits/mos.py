@@ -11,6 +11,8 @@ logging is silently disabled and training proceeds unaffected.
 """
 
 import logging
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Optional
 
 import torch
@@ -22,6 +24,30 @@ _LOGGER = logging.getLogger(__name__)
 # checkpoint on first use. Pinned to a release tag for reproducibility.
 _UTMOS_REPO = "tarepan/SpeechMOS:v1.2.0"
 _UTMOS_MODEL = "utmos22_strong"
+
+
+@contextmanager
+def _utmos_hub_lock():
+    """Serialize UTMOS Torch Hub downloads across DDP ranks sharing a cache."""
+    lock_path = Path(torch.hub.get_dir()) / "pipervoice-utmos.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("w") as lock_file:
+        try:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        except ImportError:
+            # Torch Hub training containers run on Linux; keep non-Linux imports usable.
+            pass
+        try:
+            yield
+        finally:
+            try:
+                import fcntl
+
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            except ImportError:
+                pass
 
 
 class MosPredictor:
@@ -38,7 +64,8 @@ class MosPredictor:
 
         try:
             if self.name == "utmos":
-                model = torch.hub.load(_UTMOS_REPO, _UTMOS_MODEL, trust_repo=True)
+                with _utmos_hub_lock():
+                    model = torch.hub.load(_UTMOS_REPO, _UTMOS_MODEL, trust_repo=True)
                 model.eval()
                 self._model = model
             else:
