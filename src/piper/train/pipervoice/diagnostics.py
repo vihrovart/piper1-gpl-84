@@ -28,6 +28,20 @@ def save_wav(audio: torch.Tensor, path: Path, sample_rate: int) -> None:
         wav_file.writeframes(pcm.tobytes())
 
 
+def _log_audio(model, tag: str, audio: torch.Tensor) -> None:
+    """Write a diagnostic waveform to TensorBoard when its logger supports audio."""
+    logger = getattr(model, "logger", None)
+    experiment = getattr(logger, "experiment", None)
+    if experiment is None or not hasattr(experiment, "add_audio"):
+        return
+    experiment.add_audio(
+        tag,
+        normalize_audio(audio),
+        sample_rate=model.hparams.sample_rate,
+        global_step=model.global_step,
+    )
+
+
 def _safe_name(value: str) -> str:
     """Return a filename-safe diagnostic label."""
     return "".join(char if char.isalnum() or char in "-_" else "_" for char in value)[:64]
@@ -107,7 +121,9 @@ def _write_probes(model, epoch: int, epoch_dir: Path) -> None:
                 torch.LongTensor([len(ids)]).to(model.device),
                 [0.667, 1.0, 0.8],
             )
-        save_wav(normalize_audio(audio), probe_dir / f"{_safe_name(name)}.wav", model.hparams.sample_rate)
+        safe_name = _safe_name(name)
+        save_wav(normalize_audio(audio), probe_dir / f"{safe_name}.wav", model.hparams.sample_rate)
+        _log_audio(model, f"probe/{safe_name}", audio)
 
 
 def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
@@ -142,6 +158,7 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
         for name, audio in outputs.items():
             filename = f"{prefix}_{name}.wav"
             save_wav(normalize_audio(audio), output_dir / filename, model.hparams.sample_rate)
+            _log_audio(model, f"reconstruction/{index:02d}/{name}", audio)
             files[name] = filename
         records.append({"index": index, "text": utterance.text, "files": files})
     (output_dir / "manifest.json").write_text(json.dumps({"epoch": epoch, "records": records}, ensure_ascii=False, indent=2), encoding="utf-8")
