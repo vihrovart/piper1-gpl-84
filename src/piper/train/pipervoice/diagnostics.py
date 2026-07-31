@@ -3,12 +3,27 @@
 import json
 import logging
 import wave
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 import torch
 
 _LOGGER = logging.getLogger(__name__)
+_DIAGNOSTIC_SEEDS = (84, 85, 86)
+
+
+@contextmanager
+def _fixed_rng(model, seed: int):
+    """Run a diagnostic sample without changing the training RNG state."""
+    devices = []
+    if model.device.type == "cuda":
+        devices = [model.device.index or 0]
+    with torch.random.fork_rng(devices=devices):
+        torch.manual_seed(seed)
+        if devices:
+            torch.cuda.manual_seed_all(seed)
+        yield
 
 
 def normalize_audio(audio: torch.Tensor) -> torch.Tensor:
@@ -127,12 +142,12 @@ def _write_probes(model, epoch: int, epoch_dir: Path) -> None:
 
 
 def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
-    """Write target, posterior reconstruction, and text inference WAV triplets."""
+    """Write deterministic A-G VITS path diagnostics for held-out utterances."""
     if not model.hparams.posterior_reconstruction_test:
         return
     if epoch % model.hparams.posterior_reconstruction_every_n_epochs:
         return
-    output_dir = epoch_dir / "reconstruction"
+    output_dir = epoch_dir / "diagnostics"
     output_dir.mkdir(exist_ok=True)
     records = []
     for index, utterance in enumerate(model.trainer.datamodule.test_dataset):
@@ -143,25 +158,106 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
         speaker_id = utterance.speaker_id.to(model.device) if utterance.speaker_id is not None else None
         speaker_embedding = model.model_g.emb_g(speaker_id).unsqueeze(-1) if model.model_g.n_speakers > 1 else None
         with torch.inference_mode():
-            text_audio = model(phonemes, phoneme_lengths, [0.667, 1.0, 0.8], sid=speaker_id)
-            z, _m_q, _logs_q, mask = model.model_g.enc_q(spectrogram, spectrogram_lengths, g=speaker_embedding)
+            # B: posterior sample with a fixed seed. C and D reuse that exact z.
+            with _fixed_rng(model, _DIAGNOSTIC_SEEDS[0]):
+                z, m_q, _logs_q, mask = model.model_g.enc_q(
+                    spectrogram, spectrogram_lengths, g=speaker_embedding
+                )
             posterior_audio = model.model_g.dec(z * mask, g=speaker_embedding)
+            posterior_mean_audio = model.model_g.dec(m_q * mask, g=speaker_embedding)
+
+            # D: an identity test for the learned normalizing flow.
+            z_p = model.model_g.flow(z, mask, g=speaker_embedding)
+            z_round_trip = model.model_g.flow(z_p, mask, g=speaker_embedding, reverse=True)
+            flow_round_trip_audio = model.model_g.dec(z_round_trip * mask, g=speaker_embedding)
+
+            # E: use the monotonic alignment learned from real audio as oracle durations.
+            with _fixed_rng(model, _DIAGNOSTIC_SEEDS[0]):
+                _unused, _loss, oracle_attn, _slice, _x_mask, oracle_mask, _latent = model.model_g(
+                    phonemes, phoneme_lengths, spectrogram, spectrogram_lengths, speaker_id
+                )
+            _x, prior_mean, _prior_logs, _prior_mask = model.model_g.enc_p(phonemes, phoneme_lengths)
+            oracle_prior_mean = torch.matmul(
+                oracle_attn.squeeze(1), prior_mean.transpose(1, 2)
+            ).transpose(1, 2)
+            oracle_z = model.model_g.flow(
+                oracle_prior_mean, oracle_mask, g=speaker_embedding, reverse=True
+            )
+            oracle_duration_audio = model.model_g.dec(oracle_z * oracle_mask, g=speaker_embedding)
+
+            # F: deterministic text inference. G: ordinary inference across fixed seeds.
+            full_zero_audio, predicted_attn, _predicted_mask, _latent = model.model_g.infer(
+                phonemes,
+                phoneme_lengths,
+                sid=speaker_id,
+                noise_scale=0.0,
+                length_scale=1.0,
+                noise_scale_w=0.0,
+            )
+            default_audios = {}
+            for seed in _DIAGNOSTIC_SEEDS:
+                with _fixed_rng(model, seed):
+                    default_audio, _attn, _mask, _latent = model.model_g.infer(
+                        phonemes,
+                        phoneme_lengths,
+                        sid=speaker_id,
+                        noise_scale=0.667,
+                        length_scale=1.0,
+                        noise_scale_w=0.8,
+                    )
+                default_audios[f"G_full_default_seed_{seed}"] = default_audio
         target_audio = utterance.audio_norm.to(model.device)
-        posterior_audio = posterior_audio[..., : target_audio.shape[-1]]
+        target_length = target_audio.shape[-1]
+        posterior_audio = posterior_audio[..., :target_length]
+        posterior_mean_audio = posterior_mean_audio[..., :target_length]
+        flow_round_trip_audio = flow_round_trip_audio[..., :target_length]
+        oracle_duration_audio = oracle_duration_audio[..., :target_length]
         prefix = f"{index:02d}_{_safe_name(utterance.text or str(index))}"
         outputs = {
-            "ground_truth": target_audio,
-            "posterior_reconstruction": posterior_audio,
-            "pytorch_text_inference": text_audio,
+            "A_ground_truth": target_audio,
+            "B_posterior_sample_seed_84": posterior_audio,
+            "C_posterior_mean": posterior_mean_audio,
+            "D_flow_round_trip": flow_round_trip_audio,
+            "E_oracle_duration": oracle_duration_audio,
+            "F_full_zero_noise": full_zero_audio,
+            **default_audios,
         }
         files = {}
         for name, audio in outputs.items():
             filename = f"{prefix}_{name}.wav"
             save_wav(normalize_audio(audio), output_dir / filename, model.hparams.sample_rate)
-            _log_audio(model, f"reconstruction/{index:02d}/{name}", audio)
+            _log_audio(model, f"diagnostics/{index:02d}/{name}", audio)
             files[name] = filename
-        records.append({"index": index, "text": utterance.text, "files": files})
-    (output_dir / "manifest.json").write_text(json.dumps({"epoch": epoch, "records": records}, ensure_ascii=False, indent=2), encoding="utf-8")
+        masked_difference = (z_round_trip - z) * mask
+        oracle_durations = oracle_attn.sum(dim=2).squeeze().detach().cpu().round().to(torch.int64)
+        predicted_durations = predicted_attn.sum(dim=2).squeeze().detach().cpu().round().to(torch.int64)
+        duration_error = (predicted_durations - oracle_durations).abs()
+        records.append(
+            {
+                "index": index,
+                "text": utterance.text,
+                "files": files,
+                "seeds": list(_DIAGNOSTIC_SEEDS),
+                "scales": {
+                    "F_full_zero_noise": {"noise_scale": 0.0, "noise_scale_w": 0.0},
+                    "G_full_default": {"noise_scale": 0.667, "noise_scale_w": 0.8},
+                },
+                "flow_round_trip": {
+                    "masked_mse": float(masked_difference.square().mean().item()),
+                    "masked_max_abs": float(masked_difference.abs().max().item()),
+                },
+                "durations_frames": {
+                    "oracle": oracle_durations.tolist(),
+                    "predicted": predicted_durations.tolist(),
+                    "mean_abs_error": float(duration_error.float().mean().item()),
+                    "max_abs_error": int(duration_error.max().item()),
+                },
+            }
+        )
+    (output_dir / "manifest.json").write_text(
+        json.dumps({"epoch": epoch, "records": records}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 
 def write_epoch_diagnostics(model) -> None:
