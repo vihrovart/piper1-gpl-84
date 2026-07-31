@@ -229,8 +229,12 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
             _log_audio(model, f"diagnostics/{index:02d}/{name}", audio)
             files[name] = filename
         masked_difference = (z_round_trip - z) * mask
-        oracle_durations = oracle_attn.sum(dim=2).squeeze().detach().cpu().round().to(torch.int64)
-        predicted_durations = predicted_attn.sum(dim=2).squeeze().detach().cpu().round().to(torch.int64)
+        oracle_durations = (
+            oracle_attn.sum(dim=2).squeeze(0).squeeze(0).detach().cpu().round().to(torch.int64)
+        )
+        predicted_durations = (
+            predicted_attn.sum(dim=2).squeeze(0).squeeze(0).detach().cpu().round().to(torch.int64)
+        )
         duration_error = (predicted_durations - oracle_durations).abs()
         records.append(
             {
