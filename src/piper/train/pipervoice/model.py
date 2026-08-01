@@ -3,7 +3,7 @@
 import logging
 from functools import partial
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 
@@ -11,6 +11,7 @@ from piper.train.vits.lightning import VitsModel
 
 from .lr import learning_rate_multiplier
 from .diagnostics import write_epoch_diagnostics
+from .latent_noise_augmentation import LatentNoiseAugmentation
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ class PiperVoiceVitsModel(VitsModel):
         probe_every_n_epochs: int = 1,
         posterior_reconstruction_test: bool = False,
         posterior_reconstruction_every_n_epochs: int = 5,
+        latent_noise_augmentation: Optional[dict[str, Any]] = None,
         **kwargs,
     ) -> None:
         """Initialize the upstream model and apply piperVoice training policy."""
@@ -66,6 +68,7 @@ class PiperVoiceVitsModel(VitsModel):
             "probe_every_n_epochs",
             "posterior_reconstruction_test",
             "posterior_reconstruction_every_n_epochs",
+            "latent_noise_augmentation",
         )
         self._initial_checkpoint = initial_checkpoint
         self._audio_samples_dir = Path(audio_samples_dir) if audio_samples_dir else None
@@ -90,6 +93,9 @@ class PiperVoiceVitsModel(VitsModel):
             "D": lr_d,
         }
         self._last_reported_lrs: Optional[tuple[tuple[str, float], ...]] = None
+        self.model_g.decoder_latent_augmentation = LatentNoiseAugmentation.from_config(
+            latent_noise_augmentation
+        )
         self._apply_module_freezes()
 
     def training_step(self, batch, batch_idx: int):

@@ -705,6 +705,9 @@ class SynthesizerTrn(nn.Module):
         if n_speakers > 1:
             self.emb_g = nn.Embedding(n_speakers, gin_channels)
 
+        # Optional piperVoice extension, attached after construction when enabled.
+        self.decoder_latent_augmentation: typing.Optional[nn.Module] = None
+
     def forward(self, x, x_lengths, y, y_lengths, sid=None):
         # Import here so we can avoid building the module for inference only
         from . import monotonic_align
@@ -715,8 +718,8 @@ class SynthesizerTrn(nn.Module):
         else:
             g = None
 
-        z, m_q, logs_q, y_mask = self.enc_q(y, y_lengths, g=g)
-        z_p = self.flow(z, y_mask, g=g)
+        z_kl, m_q, logs_q, y_mask = self.enc_q(y, y_lengths, g=g)
+        z_p = self.flow(z_kl, y_mask, g=g)
 
         with torch.no_grad():
             # negative cross-entropy
@@ -757,8 +760,13 @@ class SynthesizerTrn(nn.Module):
         m_p = torch.matmul(attn.squeeze(1), m_p.transpose(1, 2)).transpose(1, 2)
         logs_p = torch.matmul(attn.squeeze(1), logs_p.transpose(1, 2)).transpose(1, 2)
 
+        z_dec = (
+            self.decoder_latent_augmentation(z_kl, m_q, y_mask)
+            if self.decoder_latent_augmentation is not None
+            else z_kl
+        )
         z_slice, ids_slice = commons.rand_slice_segments(
-            z, y_lengths, self.segment_size
+            z_dec, y_lengths, self.segment_size
         )
         o = self.dec(z_slice, g=g)
         return (
@@ -768,7 +776,7 @@ class SynthesizerTrn(nn.Module):
             ids_slice,
             x_mask,
             y_mask,
-            (z, z_p, m_p, logs_p, m_q, logs_q),
+            (z_kl, z_p, m_p, logs_p, m_q, logs_q),
         )
 
     def infer(
