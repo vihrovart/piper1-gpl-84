@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from .latent_noise_sweeps import write_latent_noise_sweeps
+
 _LOGGER = logging.getLogger(__name__)
 _DIAGNOSTIC_SEEDS = (84, 85, 86)
 
@@ -160,7 +162,7 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
         with torch.inference_mode():
             # B: posterior sample with a fixed seed. C and D reuse that exact z.
             with _fixed_rng(model, _DIAGNOSTIC_SEEDS[0]):
-                z, m_q, _logs_q, mask = model.model_g.enc_q(
+                z, m_q, logs_q, mask = model.model_g.enc_q(
                     spectrogram, spectrogram_lengths, g=speaker_embedding
                 )
             posterior_audio = model.model_g.dec(z * mask, g=speaker_embedding)
@@ -176,9 +178,12 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
                 _unused, _loss, oracle_attn, _slice, _x_mask, oracle_mask, _latent = model.model_g(
                     phonemes, phoneme_lengths, spectrogram, spectrogram_lengths, speaker_id
                 )
-            _x, prior_mean, _prior_logs, _prior_mask = model.model_g.enc_p(phonemes, phoneme_lengths)
+            _x, prior_mean, prior_logs, _prior_mask = model.model_g.enc_p(phonemes, phoneme_lengths)
             oracle_prior_mean = torch.matmul(
                 oracle_attn.squeeze(1), prior_mean.transpose(1, 2)
+            ).transpose(1, 2)
+            oracle_prior_logs = torch.matmul(
+                oracle_attn.squeeze(1), prior_logs.transpose(1, 2)
             ).transpose(1, 2)
             oracle_z = model.model_g.flow(
                 oracle_prior_mean, oracle_mask, g=speaker_embedding, reverse=True
@@ -213,6 +218,19 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
         flow_round_trip_audio = flow_round_trip_audio[..., :target_length]
         oracle_duration_audio = oracle_duration_audio[..., :target_length]
         prefix = f"{index:02d}_{_safe_name(utterance.text or str(index))}"
+        sweep_manifests = write_latent_noise_sweeps(
+            model,
+            output_dir,
+            prefix,
+            index,
+            m_q,
+            logs_q,
+            mask,
+            oracle_prior_mean,
+            oracle_prior_logs,
+            oracle_mask,
+            speaker_embedding,
+        )
         outputs = {
             "A_ground_truth": target_audio,
             "B_posterior_sample_seed_84": posterior_audio,
@@ -256,6 +274,7 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
                     "mean_abs_error": float(duration_error.float().mean().item()),
                     "max_abs_error": int(duration_error.max().item()),
                 },
+                "latent_noise_sweeps": sweep_manifests,
             }
         )
     (output_dir / "manifest.json").write_text(
