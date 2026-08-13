@@ -278,19 +278,28 @@ class VitsModel(L.LightningModule):
             logw_ = torch.log(w + 1e-6) * x_mask
 
             # Duration predictor forward WITH gradients (trainable)
-            logw = self.model_g.dp(hidden_x, x_mask, g=None, noise_scale_w=1.0)
+            if self.hparams.use_sdp:
+                logw = self.model_g.dp(hidden_x, x_mask, g=None, noise_scale_w=1.0)
+            else:
+                logw = self.model_g.dp(hidden_x, x_mask, g=None)
 
             from .losses import duration_discriminator_loss, duration_generator_loss, duration_mse_loss
 
             loss_dur_mse = duration_mse_loss(logw, logw_, x_mask)
 
-            dur_disc_outputs = self.model_dur_disc(
-                hidden_x.detach(), x_mask, logw_.detach(), logw
+            # §6: Duration discriminator — TWO forward passes like VITS2 reference.
+            # 1) Detached inputs → dur_disc step (only dur_disc params update)
+            # 2) Gradients through logw → gen step (DP params update via G optimizer)
+            dur_disc_outputs_detached = self.model_dur_disc(
+                hidden_x.detach(), x_mask.detach(), logw_.detach(), logw.detach()
             )
             loss_dur_disc_all, _dr, _dg = duration_discriminator_loss(
-                dur_disc_outputs[0], dur_disc_outputs[1], x_mask
+                dur_disc_outputs_detached[0], dur_disc_outputs_detached[1], x_mask
             )
-            loss_dur_gen, _ = duration_generator_loss(dur_disc_outputs[1], x_mask)
+            dur_gen_outputs = self.model_dur_disc(
+                hidden_x.detach(), x_mask.detach(), logw_.detach(), logw
+            )
+            loss_dur_gen, _ = duration_generator_loss(dur_gen_outputs[1], x_mask)
 
             metrics = {
                 "mel": zero,
@@ -423,7 +432,7 @@ class VitsModel(L.LightningModule):
             w = _attn.sum(2)
             logw_ = torch.log(w + 1e-6) * x_mask
 
-            if self.hparams.architecture == "vits2":
+            if self.hparams.use_sdp:
                 logw = self.model_g.dp(hidden_x, x_mask, g=None, noise_scale_w=1.0)
             else:
                 logw = self.model_g.dp(hidden_x, x_mask, g=None)
@@ -457,7 +466,7 @@ class VitsModel(L.LightningModule):
             metrics["mrd_gen"] = loss_mrd_gen.detach()
             metrics["mrd_fm"] = loss_mrd_fm.detach()
             metrics["mrd_disc"] = loss_mrd_disc.detach()
-        if self.model_dur_disc is not None:
+        if self.model_dur_disc is not None and stage == "joint":
             metrics["dur_disc"] = loss_dur_disc_all.detach()
             metrics["dur_gen"] = loss_dur_gen.detach()
             # Duration statistics (§23 observability)

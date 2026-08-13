@@ -104,15 +104,22 @@ class PiperVoiceVitsModel(VitsModel):
 
     def training_step(self, batch, batch_idx: int):
         """Train G and, unless frozen, every upstream discriminator."""
-        opt_g, opt_d = self.optimizers()
-        loss_g, loss_d, metrics = self._compute_loss(batch)
+        optimizers = self.optimizers()
+        opt_g = optimizers[0]
+        opt_d = optimizers[1]
+        opt_dur_disc = optimizers[2] if len(optimizers) > 2 else None
+        loss_g, loss_d, loss_dur_disc, metrics = self._compute_loss(batch)
         sync_dist = int(getattr(self.trainer, "world_size", 1)) > 1
         self.log("loss_g", loss_g, batch_size=self.batch_size, sync_dist=sync_dist)
+        self.log(
+            "loss_dur_disc", loss_dur_disc, batch_size=self.batch_size, sync_dist=sync_dist
+        )
         self.log_dict(
             {f"train_{name}": value for name, value in metrics.items()},
             batch_size=self.batch_size,
             sync_dist=sync_dist,
         )
+        # Generator step
         opt_g.zero_grad()
         self.manual_backward(loss_g)
         self.log(
@@ -123,7 +130,15 @@ class PiperVoiceVitsModel(VitsModel):
         )
         opt_g.step()
 
-        if not self._freeze_settings["D"]:
+        # Duration discriminator step (separate, like VITS2 reference)
+        if opt_dur_disc is not None and loss_dur_disc.requires_grad:
+            self.log("loss_dur_disc_step", loss_dur_disc, batch_size=self.batch_size, sync_dist=sync_dist)
+            opt_dur_disc.zero_grad()
+            self.manual_backward(loss_dur_disc)
+            opt_dur_disc.step()
+
+        # Main discriminator step
+        if not self._freeze_settings["D"] and loss_d.requires_grad:
             self.log("loss_d", loss_d, batch_size=self.batch_size, sync_dist=sync_dist)
             opt_d.zero_grad()
             self.manual_backward(loss_d)
@@ -165,7 +180,7 @@ class PiperVoiceVitsModel(VitsModel):
                 eps=self.hparams.eps,
             ),
         ]
-        return optimizers, [
+        schedulers = [
             torch.optim.lr_scheduler.LambdaLR(
                 optimizers[0],
                 lr_lambda=partial(
@@ -185,13 +200,35 @@ class PiperVoiceVitsModel(VitsModel):
                 ),
             ),
         ]
+        # §6: Separate duration discriminator optimizer (matches VITS2 reference)
+        if self.model_dur_disc is not None:
+            optimizers.append(
+                torch.optim.AdamW(
+                    self.model_dur_disc.parameters(),
+                    lr=self.hparams.learning_rate_d,
+                    betas=self.hparams.betas_d,
+                    eps=self.hparams.eps,
+                )
+            )
+            schedulers.append(
+                torch.optim.lr_scheduler.LambdaLR(
+                    optimizers[2],
+                    lr_lambda=partial(
+                        learning_rate_multiplier,
+                        warmup_epochs=self.hparams.warmup_epochs,
+                        init_lr_ratio=self.hparams.init_lr_ratio,
+                        decay=self.hparams.lr_decay_d,
+                    ),
+                )
+            )
+        return optimizers, schedulers
 
     def on_train_epoch_start(self) -> None:
         """Report effective learning rates once per training epoch."""
         self._report_learning_rates(epoch=int(self.current_epoch), log_scalars=True)
 
     def on_train_batch_end(self, outputs, batch, batch_idx: int) -> None:
-        """Advance both manual schedulers after the last batch of an epoch."""
+        """Advance all manual schedulers after the last batch of an epoch."""
         if batch_idx + 1 != int(self.trainer.num_training_batches):
             return
         schedulers = self.lr_schedulers()
