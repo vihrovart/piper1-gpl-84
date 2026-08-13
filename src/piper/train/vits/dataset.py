@@ -19,6 +19,8 @@ from pysilero_vad import SileroVoiceActivityDetector
 from torch import FloatTensor, LongTensor
 from torch.utils.data import DataLoader, Dataset, random_split
 
+from . import commons
+
 from piper.config import PhonemeType, PiperConfig
 from piper.phoneme_ids import DEFAULT_PHONEME_ID_MAP
 from piper.phoneme_ids import phonemes_to_ids as default_phonemes_to_ids
@@ -73,6 +75,7 @@ class VitsDataModule(L.LightningDataModule):
         dataset_type: Union[str, DatasetType] = DatasetType.TEXT.value,
         phonemes_path: Optional[Union[str, Path]] = None,
         vowel_clusters: Optional[str] = None,
+        intersperse_blank: bool = False,
     ) -> None:
         super().__init__()
 
@@ -112,6 +115,9 @@ class VitsDataModule(L.LightningDataModule):
         self.trim_silence = trim_silence
         self.keep_seconds_before_silence = keep_seconds_before_silence
         self.keep_seconds_after_silence = keep_seconds_after_silence
+
+        # VITS2 blank token interspersion (§17)
+        self.intersperse_blank = intersperse_blank
 
         self.piper_config: Optional[PiperConfig] = None
         self.is_multispeaker = self.num_speakers > 1
@@ -493,7 +499,9 @@ class VitsDataModule(L.LightningDataModule):
     ) -> DataLoader:
         kwargs = dict(
             collate_fn=UtteranceCollate(
-                is_multispeaker=(self.num_speakers > 1), segment_size=self.segment_size
+                is_multispeaker=(self.num_speakers > 1),
+                segment_size=self.segment_size,
+                intersperse_blank=self.intersperse_blank,
             ),
             batch_size=self.batch_size,
             num_workers=self.num_workers,
@@ -623,9 +631,24 @@ class VitsDataset(Dataset):
 
 
 class UtteranceCollate:
-    def __init__(self, is_multispeaker: bool, segment_size: int):
+    """Collate function for VITS training batches.
+
+    Args:
+        is_multispeaker: Whether the dataset has multiple speakers.
+        segment_size: Minimum audio segment size (samples).
+        intersperse_blank: If True, insert blank (id=0) tokens between phonemes.
+            Matches VITS2 data pipeline: ``commons.intersperse(text_norm, 0)``.
+    """
+
+    def __init__(
+        self,
+        is_multispeaker: bool,
+        segment_size: int,
+        intersperse_blank: bool = False,
+    ):
         self.is_multispeaker = is_multispeaker
         self.segment_size = segment_size
+        self.intersperse_blank = intersperse_blank
 
     def __call__(self, utterances: Sequence[UtteranceTensors]) -> Batch:
         num_utterances = len(utterances)
@@ -643,6 +666,8 @@ class UtteranceCollate:
             assert utt.audio_norm is not None
 
             phoneme_length = utt.phoneme_ids.size(0)
+            if self.intersperse_blank:
+                phoneme_length = phoneme_length * 2 + 1
             spec_length = utt.spectrogram.size(1)
             audio_length = utt.audio_norm.size(0)
 
@@ -680,11 +705,17 @@ class UtteranceCollate:
         )
         for utt_idx, utt in enumerate(sorted_utterances):
             phoneme_length = utt.phoneme_ids.size(0)
+            if self.intersperse_blank:
+                phoneme_ids = commons.intersperse(utt.phoneme_ids.tolist(), 0)
+                phoneme_ids = LongTensor(phoneme_ids)
+                phoneme_length = len(phoneme_ids)
+            else:
+                phoneme_ids = utt.phoneme_ids
 
             spec_length = utt.spectrogram.size(1)
             audio_length = utt.audio_norm.size(0)
 
-            phonemes_padded[utt_idx, :phoneme_length] = utt.phoneme_ids
+            phonemes_padded[utt_idx, :phoneme_length] = phoneme_ids
             phoneme_lengths[utt_idx] = phoneme_length
 
             spec_padded[utt_idx, :, :spec_length] = utt.spectrogram

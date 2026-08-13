@@ -131,7 +131,7 @@ class PiperVoiceVitsDataModule(VitsDataModule):
 
     def _make_dataloader(self, dataset: Dataset, shuffle: bool = False, drop_last: bool = False) -> DataLoader:
         """Use upstream batching with piperVoice train shuffle semantics."""
-        kwargs = {"collate_fn": UtteranceCollate(self.is_multispeaker, self.segment_size), "batch_size": self.batch_size, "num_workers": self.num_workers, "shuffle": shuffle, "drop_last": drop_last, "pin_memory": True}
+        kwargs = {"collate_fn": UtteranceCollate(self.is_multispeaker, self.segment_size, intersperse_blank=self.intersperse_blank), "batch_size": self.batch_size, "num_workers": self.num_workers, "shuffle": shuffle, "drop_last": drop_last, "pin_memory": True}
         if self.num_workers > 0:
             kwargs.update({"persistent_workers": True, "prefetch_factor": 4})
         return DataLoader(dataset, **kwargs)

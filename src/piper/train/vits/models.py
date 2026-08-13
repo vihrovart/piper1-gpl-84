@@ -1011,6 +1011,10 @@ class SynthesizerTrn(nn.Module):
         filter_length: int = 1024,
         # VITS2: whether to intersperse blank tokens between phonemes
         intersperse_blank: bool = True,
+        # Sample rate for mel posterior filterbank (used when posterior_input=mel)
+        sample_rate: int = 22050,
+        # VITS2 §24: explicit transformer flow override. None = auto (on for vits2).
+        use_transformer_flow: typing.Optional[bool] = None,
     ):
 
         super().__init__()
@@ -1045,6 +1049,12 @@ class SynthesizerTrn(nn.Module):
         self.mel_channels = mel_channels
         self.filter_length = filter_length
         self.intersperse_blank = intersperse_blank
+        self.sample_rate = sample_rate
+        # §24: transformer flow — explicit override or auto-detect from architecture
+        self.use_transformer_flow = (
+            use_transformer_flow if use_transformer_flow is not None
+            else (architecture == "vits2")
+        )
 
         self.use_sdp = use_sdp
 
@@ -1083,7 +1093,8 @@ class SynthesizerTrn(nn.Module):
 
         # Flow selection: VITS1 uses ResidualCouplingBlock, VITS2 uses
         # ResidualCouplingTransformersBlock (Transformer + WN coupling).
-        if architecture == "vits2":
+        # §24: use_transformer_flow flag controls this independently of architecture.
+        if self.use_transformer_flow:
             self.flow = ResidualCouplingTransformersBlock(
                 inter_channels,
                 hidden_channels,
@@ -1135,7 +1146,7 @@ class SynthesizerTrn(nn.Module):
             from .mel_processing import spec_to_mel_torch
             y = spec_to_mel_torch(
                 y, self.filter_length, self.mel_channels,
-                22050, 0.0, None,
+                self.sample_rate, 0.0, None,
             )
         z_kl, m_q, logs_q, y_mask = self.enc_q(y, y_lengths, g=g)
         z_p = self.flow(z_kl, y_mask, g=g)

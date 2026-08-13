@@ -93,7 +93,7 @@ def duration_discriminator_loss(
         (total_loss, real_losses, fake_losses) where the per-sub-discriminator
         losses are plain floats.
     """
-    loss = torch.tensor(0.0, device=x_mask.device, dtype=x_mask.dtype)
+    loss = torch.tensor(0.0, device=x_mask.device, dtype=torch.float32)
     r_losses: list[float] = []
     g_losses: list[float] = []
     mask = x_mask.transpose(1, 2)  # [B, T, 1] to match [B, T, 1] output
@@ -118,7 +118,7 @@ def duration_generator_loss(
     Returns:
         (total_loss, per-sub-discriminator losses as floats).
     """
-    loss = torch.tensor(0.0, device=x_mask.device, dtype=x_mask.dtype)
+    loss = torch.tensor(0.0, device=x_mask.device, dtype=torch.float32)
     gen_losses: list[float] = []
     mask = x_mask.transpose(1, 2)  # [B, T, 1]
     for dg_list in disc_outputs:
