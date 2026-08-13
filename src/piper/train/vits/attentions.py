@@ -30,6 +30,15 @@ class Encoder(nn.Module):
         self.p_dropout = p_dropout
         self.window_size = window_size
 
+        # VITS2 speaker conditioning: project speaker embedding to hidden_channels
+        # and add it at the 3rd Transformer block (cond_layer_idx=2, paper §4.4).
+        self.gin_channels: int = kwargs.get("gin_channels", 0)
+        self.cond_layer_idx: int = kwargs.get("cond_layer_idx", 2)
+        self.spk_emb_linear: nn.Module | None = None
+        if self.gin_channels > 0:
+            self.spk_emb_linear = nn.Linear(self.gin_channels, self.hidden_channels)
+            assert self.cond_layer_idx < self.n_layers
+
         self.drop = nn.Dropout(p_dropout)
         self.attn_layers = nn.ModuleList()
         self.norm_layers_1 = nn.ModuleList()
@@ -57,12 +66,23 @@ class Encoder(nn.Module):
             )
             self.norm_layers_2.append(LayerNorm(hidden_channels))
 
-    def forward(self, x, x_mask):
+    def forward(self, x, x_mask, g=None):
         attn_mask = x_mask.unsqueeze(2) * x_mask.unsqueeze(-1)
         x = x * x_mask
-        for attn_layer, norm_layer_1, ffn_layer, norm_layer_2 in zip(
-            self.attn_layers, self.norm_layers_1, self.ffn_layers, self.norm_layers_2
+        for i, (attn_layer, norm_layer_1, ffn_layer, norm_layer_2) in enumerate(
+            zip(
+                self.attn_layers,
+                self.norm_layers_1,
+                self.ffn_layers,
+                self.norm_layers_2,
+            )
         ):
+            # VITS2: inject speaker embedding at cond_layer_idx
+            if i == self.cond_layer_idx and g is not None and self.spk_emb_linear is not None:
+                g_proj = self.spk_emb_linear(g.transpose(1, 2)).transpose(1, 2)
+                x = x + g_proj
+                x = x * x_mask
+
             y = attn_layer(x, x, attn_mask)
             y = self.drop(y)
             x = norm_layer_1(x + y)

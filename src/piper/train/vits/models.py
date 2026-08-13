@@ -165,6 +165,104 @@ class DurationPredictor(nn.Module):
         return x * x_mask
 
 
+# ---------------------------------------------------------------------------
+# VITS2 Duration Predictor
+# Extends the VITS1 convolutional backbone with Gaussian noise conditioning.
+# Reference: VITS2 paper section 4.2 — G(z_d, h_text) → predicted log duration
+# ---------------------------------------------------------------------------
+
+
+class Vits2DurationPredictor(nn.Module):
+    """VITS2 stochastic duration predictor with Gaussian noise input.
+
+    Uses the same convolutional backbone as VITS1 ``DurationPredictor`` but
+    adds a projected Gaussian noise sample ``z_d ~ N(0,1) * noise_scale_w``
+    as an additional input, making the duration prediction stochastic during
+    inference.
+
+    When ``noise_scale_w=0`` the output is deterministic (z_d is zero).
+
+    License: original backbone from Piper (GPL), VITS2 conditioning concept
+    from p0p4k/vits2_pytorch (MIT).
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        filter_channels: int,
+        kernel_size: int,
+        p_dropout: float,
+        gin_channels: int = 0,
+    ):
+        super().__init__()
+        self.in_channels = in_channels
+        self.filter_channels = filter_channels
+        self.kernel_size = kernel_size
+        self.p_dropout = p_dropout
+        self.gin_channels = gin_channels
+
+        self.drop = nn.Dropout(p_dropout)
+        self.conv_1 = nn.Conv1d(
+            in_channels, filter_channels, kernel_size, padding=kernel_size // 2
+        )
+        self.norm_1 = modules.LayerNorm(filter_channels)
+        self.conv_2 = nn.Conv1d(
+            filter_channels, filter_channels, kernel_size, padding=kernel_size // 2
+        )
+        self.norm_2 = modules.LayerNorm(filter_channels)
+        self.proj = nn.Conv1d(filter_channels, 1, 1)
+
+        # Gaussian noise projection: z_d [B, 1, T] → [B, in_channels, T]
+        self.zd_proj = nn.Conv1d(1, in_channels, 1)
+
+        if gin_channels != 0:
+            self.cond = nn.Conv1d(gin_channels, in_channels, 1)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        x_mask: torch.Tensor,
+        g: torch.Tensor | None = None,
+        noise_scale_w: float = 1.0,
+    ) -> torch.Tensor:
+        """Predict log-duration with optional stochastic noise.
+
+        Args:
+            x: Text encoder hidden states [B, C, T].
+            x_mask: Binary mask [B, 1, T].
+            g: Optional speaker conditioning.
+            noise_scale_w: Controls stochasticity. 0 = deterministic.
+
+        Returns:
+            Predicted log-duration [B, 1, T].
+        """
+        x = torch.detach(x)
+        if g is not None:
+            g = torch.detach(g)
+            x = x + self.cond(g)
+
+        # Gaussian noise conditioning: z_d ~ N(0,1) * noise_scale_w
+        if noise_scale_w > 0:
+            z_d = (
+                torch.randn(x.size(0), 1, x.size(2), device=x.device, dtype=x.dtype)
+                * noise_scale_w
+            )
+        else:
+            z_d = torch.zeros(x.size(0), 1, x.size(2), device=x.device, dtype=x.dtype)
+        x = x + self.zd_proj(z_d)
+
+        x = self.conv_1(x * x_mask)
+        x = torch.relu(x)
+        x = self.norm_1(x)
+        x = self.drop(x)
+        x = self.conv_2(x * x_mask)
+        x = torch.relu(x)
+        x = self.norm_2(x)
+        x = self.drop(x)
+        x = self.proj(x * x_mask)
+        return x * x_mask
+
+
 class TextEncoder(nn.Module):
     def __init__(
         self,
@@ -176,6 +274,7 @@ class TextEncoder(nn.Module):
         n_layers: int,
         kernel_size: int,
         p_dropout: float,
+        gin_channels: int = 0,
     ):
         super().__init__()
         self.n_vocab = n_vocab
@@ -186,23 +285,30 @@ class TextEncoder(nn.Module):
         self.n_layers = n_layers
         self.kernel_size = kernel_size
         self.p_dropout = p_dropout
+        self.gin_channels = gin_channels
 
         self.emb = nn.Embedding(n_vocab, hidden_channels)
         nn.init.normal_(self.emb.weight, 0.0, hidden_channels**-0.5)
 
         self.encoder = attentions.Encoder(
-            hidden_channels, filter_channels, n_heads, n_layers, kernel_size, p_dropout
+            hidden_channels,
+            filter_channels,
+            n_heads,
+            n_layers,
+            kernel_size,
+            p_dropout,
+            gin_channels=gin_channels,
         )
         self.proj = nn.Conv1d(hidden_channels, out_channels * 2, 1)
 
-    def forward(self, x, x_lengths):
+    def forward(self, x, x_lengths, g=None):
         x = self.emb(x) * math.sqrt(self.hidden_channels)  # [b, t, h]
         x = torch.transpose(x, 1, -1)  # [b, h, t]
         x_mask = torch.unsqueeze(
             commons.sequence_mask(x_lengths, x.size(2)), 1
         ).type_as(x)
 
-        x = self.encoder(x * x_mask, x_mask)
+        x = self.encoder(x * x_mask, x_mask, g=g)
         stats = self.proj(x) * x_mask
 
         m, logs = torch.split(stats, self.out_channels, dim=1)
@@ -233,6 +339,140 @@ class ResidualCouplingBlock(nn.Module):
         for i in range(n_flows):
             self.flows.append(
                 modules.ResidualCouplingLayer(
+                    channels,
+                    hidden_channels,
+                    kernel_size,
+                    dilation_rate,
+                    n_layers,
+                    gin_channels=gin_channels,
+                    mean_only=True,
+                )
+            )
+            self.flows.append(modules.Flip())
+
+    def forward(self, x, x_mask, g=None, reverse=False):
+        if not reverse:
+            for flow in self.flows:
+                x, _ = flow(x, x_mask, g=g, reverse=reverse)
+        else:
+            for flow in reversed(self.flows):
+                x = flow(x, x_mask, g=g, reverse=reverse)
+        return x
+
+
+# ---------------------------------------------------------------------------
+# VITS2 Transformer Flow components
+# Ported from p0p4k/vits2_pytorch (MIT license)
+# Reference: VITS2 paper (arXiv:2307.16430v1) Figure 1b
+# ---------------------------------------------------------------------------
+
+
+class ResidualCouplingTransformersLayer2(nn.Module):
+    """VITS2 flow layer: pre-conv Transformer + WN convolution.
+
+    Corresponds to ``pre_conv2`` flow type in p0p4k.  A small Transformer
+    block with a residual connection is applied to the coupling input before
+    the standard WaveNet encoder, matching Figure 1b of the VITS2 paper.
+
+    License: MIT (p0p4k/vits2_pytorch)
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        hidden_channels: int,
+        kernel_size: int,
+        dilation_rate: int,
+        n_layers: int,
+        p_dropout: float = 0,
+        gin_channels: int = 0,
+        mean_only: bool = False,
+    ):
+        assert channels % 2 == 0, "channels should be divisible by 2"
+        super().__init__()
+        self.channels = channels
+        self.hidden_channels = hidden_channels
+        self.kernel_size = kernel_size
+        self.dilation_rate = dilation_rate
+        self.n_layers = n_layers
+        self.half_channels = channels // 2
+        self.mean_only = mean_only
+
+        self.pre = nn.Conv1d(self.half_channels, hidden_channels, 1)
+        self.pre_transformer = attentions.Encoder(
+            hidden_channels,
+            hidden_channels,
+            n_heads=2,
+            n_layers=1,
+            kernel_size=kernel_size,
+            p_dropout=p_dropout,
+        )
+        self.enc = modules.WN(
+            hidden_channels,
+            kernel_size,
+            dilation_rate,
+            n_layers,
+            p_dropout=p_dropout,
+            gin_channels=gin_channels,
+        )
+        self.post = nn.Conv1d(hidden_channels, self.half_channels * (2 - mean_only), 1)
+        self.post.weight.data.zero_()
+        self.post.bias.data.zero_()
+
+    def forward(self, x, x_mask, g=None, reverse=False):
+        x0, x1 = torch.split(x, [self.half_channels] * 2, 1)
+        h = self.pre(x0) * x_mask
+        h = h + self.pre_transformer(h * x_mask, x_mask)
+        h = self.enc(h, x_mask, g=g)
+        stats = self.post(h) * x_mask
+        if not self.mean_only:
+            m, logs = torch.split(stats, [self.half_channels] * 2, 1)
+        else:
+            m = stats
+            logs = torch.zeros_like(m)
+        if not reverse:
+            x1 = m + x1 * torch.exp(logs) * x_mask
+            x = torch.cat([x0, x1], 1)
+            logdet = torch.sum(logs, [1, 2])
+            return x, logdet
+        else:
+            x1 = (x1 - m) * torch.exp(-logs) * x_mask
+            x = torch.cat([x0, x1], 1)
+            return x
+
+
+class ResidualCouplingTransformersBlock(nn.Module):
+    """VITS2 normalizing flow with Transformer coupling layers.
+
+    Factory that creates a stack of ``ResidualCouplingTransformersLayer2``
+    layers (``pre_conv2`` type) interleaved with ``Flip`` layers.
+
+    License: MIT (p0p4k/vits2_pytorch)
+    """
+
+    def __init__(
+        self,
+        channels: int,
+        hidden_channels: int,
+        kernel_size: int,
+        dilation_rate: int,
+        n_layers: int,
+        n_flows: int = 4,
+        gin_channels: int = 0,
+    ):
+        super().__init__()
+        self.channels = channels
+        self.hidden_channels = hidden_channels
+        self.kernel_size = kernel_size
+        self.dilation_rate = dilation_rate
+        self.n_layers = n_layers
+        self.n_flows = n_flows
+        self.gin_channels = gin_channels
+
+        self.flows = nn.ModuleList()
+        for _i in range(n_flows):
+            self.flows.append(
+                ResidualCouplingTransformersLayer2(
                     channels,
                     hidden_channels,
                     kernel_size,
@@ -610,9 +850,132 @@ class MultiResolutionDiscriminator(torch.nn.Module):
         return y_d_rs, y_d_gs, fmap_rs, fmap_gs
 
 
-class SynthesizerTrn(nn.Module):
+# ---------------------------------------------------------------------------
+# VITS2 Duration Discriminator
+# Ported from p0p4k/vits2_pytorch → DurationDiscriminatorV2 (MIT license)
+# Reference: VITS2 paper section 4.3
+# ---------------------------------------------------------------------------
+
+
+class DurationDiscriminatorV2(nn.Module):
+    """Time-step-wise duration discriminator for VITS2 adversarial training.
+
+    Processes the text encoder hidden states concatenated with duration values
+    (real or predicted) and produces a per-token discrimination score.
+
+    License: MIT (p0p4k/vits2_pytorch)
     """
-    Synthesizer for Training
+
+    def __init__(
+        self,
+        in_channels: int,
+        filter_channels: int,
+        kernel_size: int,
+        p_dropout: float,
+        gin_channels: int = 0,
+    ):
+        super().__init__()
+        self.in_channels = in_channels
+        self.filter_channels = filter_channels
+        self.kernel_size = kernel_size
+        self.p_dropout = p_dropout
+        self.gin_channels = gin_channels
+
+        self.conv_1 = nn.Conv1d(
+            in_channels, filter_channels, kernel_size, padding=kernel_size // 2
+        )
+        self.norm_1 = modules.LayerNorm(filter_channels)
+        self.conv_2 = nn.Conv1d(
+            filter_channels, filter_channels, kernel_size, padding=kernel_size // 2
+        )
+        self.norm_2 = modules.LayerNorm(filter_channels)
+        self.dur_proj = nn.Conv1d(1, filter_channels, 1)
+
+        self.pre_out_conv_1 = nn.Conv1d(
+            2 * filter_channels, filter_channels, kernel_size, padding=kernel_size // 2
+        )
+        self.pre_out_norm_1 = modules.LayerNorm(filter_channels)
+        self.pre_out_conv_2 = nn.Conv1d(
+            filter_channels, filter_channels, kernel_size, padding=kernel_size // 2
+        )
+        self.pre_out_norm_2 = modules.LayerNorm(filter_channels)
+
+        self.output_layer = nn.Sequential(nn.Linear(filter_channels, 1), nn.Sigmoid())
+
+    def forward_probability(
+        self,
+        x: torch.Tensor,
+        x_mask: torch.Tensor,
+        dur: torch.Tensor,
+        g: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute discrimination probability for a single duration tensor.
+
+        Args:
+            x: Text encoder hidden states [B, C, T].
+            x_mask: Binary mask [B, 1, T].
+            dur: Duration values [B, 1, T] (real or predicted).
+            g: Optional speaker conditioning (unused, reserved).
+
+        Returns:
+            Per-token probability [B, T, 1].
+        """
+        dur = self.dur_proj(dur)
+        x = torch.cat([x, dur], dim=1)
+        x = self.pre_out_conv_1(x * x_mask)
+        x = torch.relu(x)
+        x = self.pre_out_norm_1(x)
+        x = self.pre_out_conv_2(x * x_mask)
+        x = torch.relu(x)
+        x = self.pre_out_norm_2(x)
+        x = x * x_mask
+        x = x.transpose(1, 2)
+        output_prob = self.output_layer(x)
+        return output_prob
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        x_mask: torch.Tensor,
+        dur_r: torch.Tensor,
+        dur_hat: torch.Tensor,
+        g: torch.Tensor | None = None,
+    ) -> list[list[torch.Tensor]]:
+        """Forward pass for both real and predicted durations.
+
+        Args:
+            x: Text encoder hidden states [B, C, T].
+            x_mask: Binary mask [B, 1, T].
+            dur_r: Real durations [B, 1, T].
+            dur_hat: Predicted durations [B, 1, T].
+            g: Optional speaker conditioning (unused, reserved).
+
+        Returns:
+            List of [real_probs, fake_probs], each [B, T, 1].
+        """
+        x = torch.detach(x)
+        x = self.conv_1(x * x_mask)
+        x = torch.relu(x)
+        x = self.norm_1(x)
+        x = self.conv_2(x * x_mask)
+        x = torch.relu(x)
+        x = self.norm_2(x)
+
+        output_probs = []
+        for dur in [dur_r, dur_hat]:
+            output_prob = self.forward_probability(x, x_mask, dur, g)
+            output_probs.append([output_prob])
+
+        return output_probs
+
+
+class SynthesizerTrn(nn.Module):
+    """Synthesizer for Training.
+
+    Supports both VITS (``architecture="vits"``) and VITS2
+    (``architecture="vits2"``) architectures.  The architecture flag controls
+    the normalizing flow module and enables VITS2-specific features such as
+    noisy MAS and the adversarial duration predictor.
     """
 
     def __init__(
@@ -636,6 +999,18 @@ class SynthesizerTrn(nn.Module):
         n_speakers: int = 1,
         gin_channels: int = 0,
         use_sdp: bool = True,
+        # VITS2 architecture switch
+        architecture: str = "vits",
+        # VITS2 noisy MAS settings
+        use_noise_scaled_mas: bool = False,
+        mas_noise_scale_initial: float = 0.01,
+        noise_scale_delta: float = 2e-6,
+        # VITS2 posterior input: "linear" (legacy) or "mel" (paper)
+        posterior_input: str = "linear",
+        mel_channels: int = 80,
+        filter_length: int = 1024,
+        # VITS2: whether to intersperse blank tokens between phonemes
+        intersperse_blank: bool = True,
     ):
 
         super().__init__()
@@ -658,6 +1033,19 @@ class SynthesizerTrn(nn.Module):
         self.n_speakers = n_speakers
         self.gin_channels = gin_channels
 
+        # VITS2 architecture selection
+        self.architecture = architecture
+        self.use_noise_scaled_mas = use_noise_scaled_mas
+        self.mas_noise_scale_initial = mas_noise_scale_initial
+        self.noise_scale_delta = noise_scale_delta
+        self.current_mas_noise_scale = (
+            mas_noise_scale_initial if use_noise_scaled_mas else 0.0
+        )
+        self.posterior_input = posterior_input
+        self.mel_channels = mel_channels
+        self.filter_length = filter_length
+        self.intersperse_blank = intersperse_blank
+
         self.use_sdp = use_sdp
 
         self.enc_p = TextEncoder(
@@ -669,6 +1057,7 @@ class SynthesizerTrn(nn.Module):
             n_layers,
             kernel_size,
             p_dropout,
+            gin_channels=gin_channels,
         )
         self.dec = Generator(
             inter_channels,
@@ -680,8 +1069,10 @@ class SynthesizerTrn(nn.Module):
             upsample_kernel_sizes,
             gin_channels=gin_channels,
         )
+        # Posterior encoder input channels: mel (80) or linear (spec_channels)
+        enc_q_in_channels = mel_channels if posterior_input == "mel" else spec_channels
         self.enc_q = PosteriorEncoder(
-            spec_channels,
+            enc_q_in_channels,
             inter_channels,
             hidden_channels,
             5,
@@ -689,13 +1080,30 @@ class SynthesizerTrn(nn.Module):
             16,
             gin_channels=gin_channels,
         )
-        self.flow = ResidualCouplingBlock(
-            inter_channels, hidden_channels, 5, 1, 4, gin_channels=gin_channels
-        )
+
+        # Flow selection: VITS1 uses ResidualCouplingBlock, VITS2 uses
+        # ResidualCouplingTransformersBlock (Transformer + WN coupling).
+        if architecture == "vits2":
+            self.flow = ResidualCouplingTransformersBlock(
+                inter_channels,
+                hidden_channels,
+                5,
+                1,
+                4,
+                gin_channels=gin_channels,
+            )
+        else:
+            self.flow = ResidualCouplingBlock(
+                inter_channels, hidden_channels, 5, 1, 4, gin_channels=gin_channels
+            )
 
         if use_sdp:
             self.dp = StochasticDurationPredictor(
                 hidden_channels, 192, 3, 0.5, 4, gin_channels=gin_channels
+            )
+        elif architecture == "vits2":
+            self.dp = Vits2DurationPredictor(
+                hidden_channels, 256, 3, 0.5, gin_channels=gin_channels
             )
         else:
             self.dp = DurationPredictor(
@@ -712,12 +1120,23 @@ class SynthesizerTrn(nn.Module):
         # Import here so we can avoid building the module for inference only
         from . import monotonic_align
 
-        x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths)
         if self.n_speakers > 1:
             g = self.emb_g(sid).unsqueeze(-1)  # [b, h, 1]
         else:
             g = None
 
+        x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths, g=g)
+        # Cache text encoder hidden states for duration discriminator reuse
+        self._enc_p_hidden = x
+        self._enc_p_mask = x_mask
+
+        # VITS2 mel posterior: convert linear spectrogram to mel before enc_q
+        if self.posterior_input == "mel":
+            from .mel_processing import spec_to_mel_torch
+            y = spec_to_mel_torch(
+                y, self.filter_length, self.mel_channels,
+                22050, 0.0, None,
+            )
         z_kl, m_q, logs_q, y_mask = self.enc_q(y, y_lengths, g=g)
         z_p = self.flow(z_kl, y_mask, g=g)
 
@@ -738,6 +1157,15 @@ class SynthesizerTrn(nn.Module):
             )  # [b, 1, t_s]
             neg_cent = neg_cent1 + neg_cent2 + neg_cent3 + neg_cent4
 
+            # VITS2 noisy MAS: add Gaussian noise scaled by std(neg_cent)
+            if self.use_noise_scaled_mas and self.current_mas_noise_scale > 0:
+                epsilon = (
+                    torch.std(neg_cent)
+                    * torch.randn_like(neg_cent)
+                    * self.current_mas_noise_scale
+                )
+                neg_cent = neg_cent + epsilon
+
             attn_mask = torch.unsqueeze(x_mask, 2) * torch.unsqueeze(y_mask, -1)
             attn = (
                 monotonic_align.maximum_path(neg_cent, attn_mask.squeeze(1))
@@ -749,6 +1177,13 @@ class SynthesizerTrn(nn.Module):
         if self.use_sdp:
             l_length = self.dp(x, x_mask, w, g=g)
             l_length = l_length / torch.sum(x_mask)
+        elif self.architecture == "vits2":
+            # VITS2: MSE loss on predicted log-duration vs real log-duration
+            logw_ = torch.log(w + 1e-6) * x_mask
+            logw = self.dp(x, x_mask, g=g)
+            l_length = torch.sum((logw - logw_) ** 2, [1, 2]) / torch.sum(
+                x_mask
+            )
         else:
             logw_ = torch.log(w + 1e-6) * x_mask
             logw = self.dp(x, x_mask, g=g)
@@ -789,15 +1224,18 @@ class SynthesizerTrn(nn.Module):
         noise_scale_w=0.8,
         max_len=None,
     ):
-        x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths)
         if self.n_speakers > 1:
             assert sid is not None, "Missing speaker id"
             g = self.emb_g(sid).unsqueeze(-1)  # [b, h, 1]
         else:
             g = None
 
+        x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths, g=g)
+
         if self.use_sdp:
             logw = self.dp(x, x_mask, g=g, reverse=True, noise_scale=noise_scale_w)
+        elif self.architecture == "vits2":
+            logw = self.dp(x, x_mask, g=g, noise_scale_w=noise_scale_w)
         else:
             logw = self.dp(x, x_mask, g=g)
         w = torch.exp(logw) * x_mask * length_scale

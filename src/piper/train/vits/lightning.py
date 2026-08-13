@@ -2,6 +2,7 @@
 
 import ast
 import logging
+import math
 import operator
 from functools import reduce
 from typing import Optional
@@ -16,6 +17,7 @@ from .dataset import Batch
 from .losses import discriminator_loss, feature_loss, generator_loss, kl_loss
 from .mel_processing import mel_spectrogram_torch, spec_to_mel_torch
 from .models import (
+    DurationDiscriminatorV2,
     MultiPeriodDiscriminator,
     MultiResolutionDiscriminator,
     SynthesizerTrn,
@@ -68,6 +70,12 @@ class VitsModel(L.LightningModule):
         # ZERO inference cost (discriminators are discarded after training).
         # Opt-in so it never destabilizes the existing baseline.
         use_mrd: bool = False,
+        # VITS2 architecture: "vits" (default, legacy) or "vits2"
+        architecture: str = "vits",
+        # VITS2 noisy MAS settings
+        use_noise_scaled_mas: bool = False,
+        mas_noise_scale_initial: float = 0.01,
+        noise_scale_delta: float = 2e-6,
         # training
         learning_rate: float = 2e-4,
         learning_rate_d: float = 1e-4,
@@ -92,6 +100,13 @@ class VitsModel(L.LightningModule):
         # (or "none") to disable. Logged as "val_mos" -- a perceptual-quality
         # signal that can be monitored for early stopping (mode="max").
         mos_metric: Optional[str] = "utmos",
+        # VITS2 training stage: "acoustic" (default), "duration", or "joint"
+        training_stage: str = "acoustic",
+        # VITS2 posterior input: "linear" (legacy) or "mel" (paper)
+        posterior_input: str = "linear",
+        mel_channels: int = 80,
+        # VITS2: whether to intersperse blank tokens between phonemes
+        intersperse_blank: bool = True,
         # unused
         dataset: object = None,
         **kwargs,
@@ -159,6 +174,14 @@ class VitsModel(L.LightningModule):
             n_speakers=self.hparams.num_speakers,
             gin_channels=self.hparams.gin_channels,
             use_sdp=self.hparams.use_sdp,
+            architecture=self.hparams.architecture,
+            use_noise_scaled_mas=self.hparams.use_noise_scaled_mas,
+            mas_noise_scale_initial=self.hparams.mas_noise_scale_initial,
+            noise_scale_delta=self.hparams.noise_scale_delta,
+            posterior_input=self.hparams.posterior_input,
+            mel_channels=self.hparams.mel_channels,
+            filter_length=self.hparams.filter_length,
+            intersperse_blank=self.hparams.intersperse_blank,
         )
         self.model_d = MultiPeriodDiscriminator(
             use_spectral_norm=self.hparams.use_spectral_norm
@@ -170,6 +193,22 @@ class VitsModel(L.LightningModule):
             self.model_mrd = MultiResolutionDiscriminator(
                 use_spectral_norm=self.hparams.use_spectral_norm
             )
+
+        # VITS2 duration discriminator (training-only, discarded after training).
+        self.model_dur_disc: Optional[DurationDiscriminatorV2] = None
+        if self.hparams.architecture == "vits2":
+            self.model_dur_disc = DurationDiscriminatorV2(
+                in_channels=self.hparams.hidden_channels,
+                filter_channels=self.hparams.hidden_channels,
+                kernel_size=3,
+                p_dropout=0.1,
+                gin_channels=self.hparams.gin_channels
+                if self.hparams.num_speakers > 1
+                else 0,
+            )
+
+        # VITS2 training stage: "acoustic" (default), "duration", or "joint"
+        self.training_stage: str = kwargs.get("training_stage", "acoustic")
 
         # Optional perceptual-quality predictor (lazily loaded on first use).
         self._mos_predictor: Optional[MosPredictor] = None
@@ -192,7 +231,13 @@ class VitsModel(L.LightningModule):
         return audio
 
     def _compute_loss(self, batch: Batch):
-        # g step
+        """Compute training losses based on the current training stage.
+
+        Stages:
+            acoustic  — full VITS1-style training (generator + waveform disc)
+            duration  — freeze acoustic, train only duration predictor + disc
+            joint     — train everything together (experimental)
+        """
         x, x_lengths, y, _, spec, spec_lengths, speaker_ids = (
             batch.phoneme_ids,
             batch.phoneme_lengths,
@@ -202,6 +247,73 @@ class VitsModel(L.LightningModule):
             batch.spectrogram_lengths,
             batch.speaker_ids if batch.speaker_ids is not None else None,
         )
+        stage = self.training_stage
+        zero = y.new_zeros(())
+
+        # ------------------------------------------------------------------
+        # Duration stage: frozen acoustic forward + duration-only losses
+        # ------------------------------------------------------------------
+        if stage == "duration":
+            with torch.no_grad():
+                (
+                    y_hat,
+                    l_length,
+                    _attn,
+                    ids_slice,
+                    _x_mask,
+                    z_mask,
+                    (_z, z_p, m_p, logs_p, _m_q, logs_q),
+                ) = self.model_g(x, x_lengths, spec, spec_lengths, speaker_ids)
+
+            hidden_x = self.model_g._enc_p_hidden
+            x_mask = self.model_g._enc_p_mask
+            w = _attn.sum(2)
+            logw_ = torch.log(w + 1e-6) * x_mask
+
+            # Duration predictor forward WITH gradients (trainable)
+            logw = self.model_g.dp(hidden_x, x_mask, g=None, noise_scale_w=1.0)
+
+            from .losses import duration_discriminator_loss, duration_generator_loss, duration_mse_loss
+
+            loss_dur_mse = duration_mse_loss(logw, logw_, x_mask)
+
+            dur_disc_outputs = self.model_dur_disc(
+                hidden_x.detach(), x_mask, logw_.detach(), logw
+            )
+            loss_dur_disc_all, _dr, _dg = duration_discriminator_loss(
+                dur_disc_outputs[0], dur_disc_outputs[1], x_mask
+            )
+
+            dur_gen_outputs = self.model_dur_disc(
+                hidden_x.detach(), x_mask, logw_.detach(), logw
+            )
+            loss_dur_gen, _ = duration_generator_loss(dur_gen_outputs[1], x_mask)
+
+            metrics = {
+                "mel": zero,
+                "kl": zero,
+                "dur": zero,
+                "fm": zero,
+                "gen": zero,
+                "disc": zero,
+                "dur_mse": loss_dur_mse.detach(),
+                "dur_disc": loss_dur_disc_all.detach(),
+                "dur_gen": loss_dur_gen.detach(),
+                # Duration statistics (§23 observability)
+                "dur_real_mean": w.detach().mean(),
+                "dur_real_std": w.detach().std(),
+                "dur_pred_mean": torch.exp(logw).detach().mean(),
+                "dur_pred_std": torch.exp(logw).detach().std(),
+            }
+            if self.model_g.use_noise_scaled_mas:
+                metrics["mas_noise_scale"] = self.model_g.current_mas_noise_scale
+            # In duration stage, generator loss = duration losses only
+            loss_gen_all = loss_dur_mse + loss_dur_gen
+            return loss_gen_all, zero, loss_dur_disc_all, metrics
+
+        # ------------------------------------------------------------------
+        # Acoustic or joint stage: full forward pass
+        # ------------------------------------------------------------------
         (
             y_hat,
             l_length,
@@ -291,10 +403,35 @@ class VitsModel(L.LightningModule):
                 loss_mrd_disc, _, _ = discriminator_loss(y_dr_r_det, y_dr_g_det)
                 loss_disc_all = loss_disc_all + loss_mrd_disc
 
-        # Individual components for logging/monitoring. "mel" is the raw
-        # (unweighted) mel L1, which is the most quality-correlated signal and
-        # the recommended target for early stopping/checkpointing -- unlike the
-        # adversarial losses, which only reflect the G/D equilibrium.
+        # VITS2 duration discriminator (joint stage only)
+        loss_dur_disc_all = y.new_zeros(())
+        loss_dur_gen = y.new_zeros(())
+        if self.model_dur_disc is not None:
+            hidden_x = self.model_g._enc_p_hidden
+            x_mask = self.model_g._enc_p_mask
+            w = _attn.sum(2)
+            logw_ = torch.log(w + 1e-6) * x_mask
+
+            if hasattr(self.model_g.dp, "zd_proj"):
+                logw = self.model_g.dp(hidden_x, x_mask, g=None, noise_scale_w=1.0)
+            else:
+                logw = self.model_g.dp(hidden_x, x_mask, g=None)
+
+            dur_disc_outputs = self.model_dur_disc(
+                hidden_x.detach(), x_mask.detach(), logw_.detach(), logw.detach()
+            )
+            from .losses import duration_discriminator_loss, duration_generator_loss
+
+            loss_dur_disc_all, _dur_disc_r, _dur_disc_g = duration_discriminator_loss(
+                dur_disc_outputs[0], dur_disc_outputs[1], x_mask
+            )
+            dur_gen_outputs = self.model_dur_disc(
+                hidden_x, x_mask, logw_, logw
+            )
+            loss_dur_gen, _ = duration_generator_loss(dur_gen_outputs[1], x_mask)
+            loss_gen_all = loss_gen_all + loss_dur_gen
+
+        # Individual components for logging/monitoring
         metrics = {
             "mel": mel_l1.detach(),
             "kl": kl.detach(),
@@ -307,32 +444,78 @@ class VitsModel(L.LightningModule):
             metrics["mrd_gen"] = loss_mrd_gen.detach()
             metrics["mrd_fm"] = loss_mrd_fm.detach()
             metrics["mrd_disc"] = loss_mrd_disc.detach()
+        if self.model_dur_disc is not None:
+            metrics["dur_disc"] = loss_dur_disc_all.detach()
+            metrics["dur_gen"] = loss_dur_gen.detach()
+            # Duration statistics (§23 observability)
+            w_real = _attn.sum(2).detach()
+            metrics["dur_real_mean"] = w_real.mean()
+            metrics["dur_real_std"] = w_real.std()
+            metrics["dur_pred_mean"] = torch.exp(l_length.detach()).mean()
+            metrics["dur_pred_std"] = torch.exp(l_length.detach()).std()
+        if self.model_g.use_noise_scaled_mas:
+            metrics["mas_noise_scale"] = self.model_g.current_mas_noise_scale
 
-        return loss_gen_all, loss_disc_all, metrics
+        return loss_gen_all, loss_disc_all, loss_dur_disc_all, metrics
 
     def training_step(self, batch: Batch, batch_idx: int):
-        opt_g, opt_d = self.optimizers()
-        loss_g, loss_d, metrics = self._compute_loss(batch)
+        optimizers = self.optimizers()
+        opt_g, opt_d = optimizers[0], optimizers[1]
+
+        # VITS2 noisy MAS: decay noise scale with global step
+        if self.model_g.use_noise_scaled_mas:
+            current = (
+                self.model_g.mas_noise_scale_initial
+                - self.model_g.noise_scale_delta * self.global_step
+            )
+            self.model_g.current_mas_noise_scale = max(current, 0.0)
+
+        loss_g, loss_d, loss_dur_disc, metrics = self._compute_loss(batch)
 
         self.log("loss_g", loss_g, batch_size=self.batch_size)
         self.log_dict(
             {f"train_{name}": value for name, value in metrics.items()},
             batch_size=self.batch_size,
         )
-        opt_g.zero_grad()
-        # No retain_graph: loss_d is built from an independent discriminator
-        # forward on y_hat.detach(), so freeing the generator graph here is
-        # safe and cuts peak memory (lets larger batches fit on 24 GB).
-        self.manual_backward(loss_g)
-        opt_g.step()
 
-        self.log("loss_d", loss_d, batch_size=self.batch_size)
-        opt_d.zero_grad()
-        self.manual_backward(loss_d)
-        opt_d.step()
+        # Training stage logic per VITS2 paper Section 4:
+        #   acoustic  — train acoustic components + waveform disc; skip dur disc
+        #   duration  — freeze acoustic, train only duration G/D
+        #   joint     — train everything (experimental)
+        stage = self.training_stage
+
+        if stage == "duration":
+            # Duration stage: only update duration predictor + discriminator.
+            # Acoustic forward still runs (needed for alignment/durations) but
+            # we skip the acoustic optimizer step so those weights stay frozen.
+            if self.model_dur_disc is not None and loss_dur_disc.item() > 0:
+                opt_dur_disc = optimizers[2]
+                self.log("loss_dur_disc", loss_dur_disc, batch_size=self.batch_size)
+                opt_dur_disc.zero_grad()
+                self.manual_backward(loss_dur_disc)
+                opt_dur_disc.step()
+        else:
+            # acoustic (default) or joint: update acoustic generator
+            opt_g.zero_grad()
+            self.manual_backward(loss_g)
+            opt_g.step()
+
+            # Waveform discriminator
+            self.log("loss_d", loss_d, batch_size=self.batch_size)
+            opt_d.zero_grad()
+            self.manual_backward(loss_d)
+            opt_d.step()
+
+            # Duration discriminator (only in joint mode or when available)
+            if stage == "joint" and self.model_dur_disc is not None and loss_dur_disc.item() > 0:
+                opt_dur_disc = optimizers[2]
+                self.log("loss_dur_disc", loss_dur_disc, batch_size=self.batch_size)
+                opt_dur_disc.zero_grad()
+                self.manual_backward(loss_dur_disc)
+                opt_dur_disc.step()
 
     def validation_step(self, batch: Batch, batch_idx: int):
-        loss_g, _loss_d, metrics = self._compute_loss(batch)
+        loss_g, _loss_d, _loss_dur_disc, metrics = self._compute_loss(batch)
         val_loss = loss_g  # kept for backwards compatibility
         self.log("val_loss", val_loss, batch_size=self.batch_size)
 
@@ -431,6 +614,21 @@ class VitsModel(L.LightningModule):
                 optimizers[1], gamma=self.hparams.lr_decay_d
             ),
         ]
+
+        # VITS2: add duration discriminator optimizer when architecture=vits2
+        if self.model_dur_disc is not None:
+            optim_dur_disc = torch.optim.AdamW(
+                self.model_dur_disc.parameters(),
+                lr=self.hparams.learning_rate_d,
+                betas=self.hparams.betas_d,
+                eps=self.hparams.eps,
+            )
+            optimizers.append(optim_dur_disc)
+            schedulers.append(
+                torch.optim.lr_scheduler.ExponentialLR(
+                    optimizers[2], gamma=self.hparams.lr_decay_d
+                )
+            )
 
         return optimizers, schedulers
 
