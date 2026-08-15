@@ -80,7 +80,7 @@ class VitsModel(L.LightningModule):
         learning_rate: float = 2e-4,
         learning_rate_d: float = 1e-4,
         betas: tuple[float, float] = (0.8, 0.99),
-        betas_d: tuple[float, float] = (0.5, 0.9),
+        betas_d: tuple[float, float] = (0.8, 0.99),
         eps: float = 1e-9,
         lr_decay: float = 0.999875,
         lr_decay_d: float = 0.9999,

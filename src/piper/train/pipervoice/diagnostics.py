@@ -160,10 +160,22 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
         speaker_id = utterance.speaker_id.to(model.device) if utterance.speaker_id is not None else None
         speaker_embedding = model.model_g.emb_g(speaker_id).unsqueeze(-1) if model.model_g.n_speakers > 1 else None
         with torch.inference_mode():
+            # Convert linear spectrogram to mel for enc_q when posterior_input == "mel".
+            enc_q_input = spectrogram
+            if model.model_g.posterior_input == "mel":
+                from piper.train.vits.mel_processing import spec_to_mel_torch
+                enc_q_input = spec_to_mel_torch(
+                    spectrogram,
+                    model.model_g.filter_length,
+                    model.model_g.mel_channels,
+                    model.model_g.sample_rate,
+                    0.0,
+                    None,
+                )
             # B: posterior sample with a fixed seed. C and D reuse that exact z.
             with _fixed_rng(model, _DIAGNOSTIC_SEEDS[0]):
                 z, m_q, logs_q, mask = model.model_g.enc_q(
-                    spectrogram, spectrogram_lengths, g=speaker_embedding
+                    enc_q_input, spectrogram_lengths, g=speaker_embedding
                 )
             posterior_audio = model.model_g.dec(z * mask, g=speaker_embedding)
             posterior_mean_audio = model.model_g.dec(m_q * mask, g=speaker_embedding)
