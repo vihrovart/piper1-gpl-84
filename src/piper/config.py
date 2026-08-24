@@ -7,6 +7,7 @@ from typing import Any, Final, Mapping, Optional, Sequence, Set, Tuple
 DEFAULT_NOISE_SCALE: Final = 0.667
 DEFAULT_LENGTH_SCALE: Final = 1.0
 DEFAULT_NOISE_W_SCALE: Final = 0.8
+DEFAULT_SDP_RATIO: Final = 0.0
 
 DEFAULT_HOP_LENGTH: Final = 256
 
@@ -49,6 +50,7 @@ class PiperConfig:
     length_scale: float = DEFAULT_LENGTH_SCALE
     noise_scale: float = DEFAULT_NOISE_SCALE
     noise_w_scale: float = DEFAULT_NOISE_W_SCALE
+    sdp_ratio: float = DEFAULT_SDP_RATIO
 
     hop_length: int = DEFAULT_HOP_LENGTH
 
@@ -75,6 +77,7 @@ class PiperConfig:
             noise_scale=inference.get("noise_scale", DEFAULT_NOISE_SCALE),
             length_scale=inference.get("length_scale", DEFAULT_LENGTH_SCALE),
             noise_w_scale=inference.get("noise_w", DEFAULT_NOISE_W_SCALE),
+            sdp_ratio=inference.get("sdp_ratio", DEFAULT_SDP_RATIO),
             #
             espeak_voice=config["espeak"]["voice"],
             phoneme_id_map=config["phoneme_id_map"],
@@ -108,6 +111,7 @@ class PiperConfig:
                 "noise_scale": self.noise_scale,
                 "length_scale": self.length_scale,
                 "noise_w": self.noise_w_scale,
+                "sdp_ratio": self.sdp_ratio,
             },
             "phoneme_id_map": self.phoneme_id_map,
             "speaker_id_map": self.speaker_id_map,
@@ -141,6 +145,9 @@ class SynthesisConfig:
 
     noise_w_scale: Optional[float] = None
     """Amount of phoneme width noise to add."""
+
+    sdp_ratio: Optional[float] = None
+    """Blend between deterministic DP (0) and stochastic DP (1)."""
 
     normalize_audio: bool = True
     """Enable/disable scaling audio samples to fit full range."""

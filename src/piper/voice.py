@@ -462,6 +462,90 @@ class PiperVoice:
 
         return None
 
+    def phoneme_features_to_audio(
+        self,
+        phoneme_ids: Sequence[int],
+        stress_ids: Sequence[int],
+        word_position_ids: Sequence[int],
+        syn_config: Optional[SynthesisConfig] = None,
+        include_alignments: bool = False,
+    ) -> Union[np.ndarray, Tuple[np.ndarray, Optional[np.ndarray]]]:
+        """Synthesize V4 audio from synchronized logical-phone feature streams."""
+        if syn_config is None:
+            syn_config = _DEFAULT_SYNTHESIS_CONFIG
+
+        if not (len(phoneme_ids) == len(stress_ids) == len(word_position_ids)):
+            raise ValueError(
+                "phoneme_ids, stress_ids, and word_position_ids must have equal lengths"
+            )
+        if not phoneme_ids:
+            raise ValueError("phoneme feature streams must not be empty")
+
+        input_names = {item.name for item in self.session.get_inputs()}
+        required_inputs = {"stress_ids", "word_position_ids", "sdp_ratio"}
+        missing_inputs = required_inputs - input_names
+        if missing_inputs:
+            raise ValueError(
+                "voice model does not expose the V4 feature inputs: "
+                + ", ".join(sorted(missing_inputs))
+            )
+
+        speaker_id = syn_config.speaker_id
+        length_scale = syn_config.length_scale
+        noise_scale = syn_config.noise_scale
+        noise_w_scale = syn_config.noise_w_scale
+        sdp_ratio = syn_config.sdp_ratio
+
+        if length_scale is None:
+            length_scale = self.config.length_scale
+        if noise_scale is None:
+            noise_scale = self.config.noise_scale
+        if noise_w_scale is None:
+            noise_w_scale = self.config.noise_w_scale
+        if sdp_ratio is None:
+            sdp_ratio = self.config.sdp_ratio
+        if not 0.0 <= float(sdp_ratio) <= 1.0:
+            raise ValueError("sdp_ratio must be in [0, 1]")
+
+        phoneme_ids_array = np.expand_dims(np.asarray(phoneme_ids, dtype=np.int64), 0)
+        stress_ids_array = np.expand_dims(np.asarray(stress_ids, dtype=np.int64), 0)
+        word_position_ids_array = np.expand_dims(
+            np.asarray(word_position_ids, dtype=np.int64), 0
+        )
+        phoneme_ids_lengths = np.asarray([phoneme_ids_array.shape[1]], dtype=np.int64)
+        scales = np.asarray(
+            [noise_scale, length_scale, noise_w_scale],
+            dtype=np.float32,
+        )
+
+        args = {
+            "input": phoneme_ids_array,
+            "input_lengths": phoneme_ids_lengths,
+            "stress_ids": stress_ids_array,
+            "word_position_ids": word_position_ids_array,
+            "scales": scales,
+            "sdp_ratio": np.asarray([sdp_ratio], dtype=np.float32),
+        }
+
+        if self.config.num_speakers <= 1:
+            speaker_id = None
+        if (self.config.num_speakers > 1) and (speaker_id is None):
+            speaker_id = self.config.default_speaker_id
+        if speaker_id is not None:
+            args["sid"] = np.asarray([speaker_id], dtype=np.int64)
+
+        result = self.session.run(None, args)
+        audio = result[0].squeeze()
+        if not include_alignments:
+            return audio
+        if len(result) == 1:
+            return audio, None
+
+        phoneme_id_samples = (result[1].squeeze() * self.config.hop_length).astype(
+            np.int64
+        )
+        return audio, phoneme_id_samples
+
     def phoneme_ids_to_audio(
         self,
         phoneme_ids: list[int],
@@ -480,6 +564,13 @@ class PiperVoice:
         value will be a tuple instead with (audio, phoneme_id_samples) where
         phoneme_id_samples contains the number of audio samples per phoneme id.
         """
+        input_names = {item.name for item in self.session.get_inputs()}
+        if {"stress_ids", "word_position_ids", "sdp_ratio"} & input_names:
+            raise ValueError(
+                "V4 voice requires synchronized text features; "
+                "use phoneme_features_to_audio()"
+            )
+
         if syn_config is None:
             syn_config = _DEFAULT_SYNTHESIS_CONFIG
 
