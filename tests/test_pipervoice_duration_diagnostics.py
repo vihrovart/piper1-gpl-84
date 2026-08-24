@@ -1,0 +1,103 @@
+import json
+import math
+from types import SimpleNamespace
+
+import torch
+
+from piper.train.pipervoice.diagnostics import (
+    _duration_trace,
+    _write_duration_json,
+)
+from piper.train.vits.models import SynthesizerTrn
+
+
+def _model() -> SynthesizerTrn:
+    return SynthesizerTrn(
+        n_vocab=32,
+        spec_channels=5,
+        segment_size=4,
+        inter_channels=8,
+        hidden_channels=8,
+        filter_channels=16,
+        n_heads=2,
+        n_layers=1,
+        kernel_size=3,
+        p_dropout=0.0,
+        resblock="2",
+        resblock_kernel_sizes=(3,),
+        resblock_dilation_sizes=((1, 2),),
+        upsample_rates=(2,),
+        upsample_initial_channel=16,
+        upsample_kernel_sizes=(4,),
+        n_speakers=1,
+        gin_channels=0,
+        use_sdp=True,
+        dual_duration_predictor=True,
+    ).eval()
+
+
+def test_duration_trace_contains_mas_sdp_dp_blend_and_boundaries(monkeypatch):
+    model_g = _model()
+    wrapper = SimpleNamespace(
+        model_g=model_g,
+        device=torch.device("cpu"),
+        hparams=SimpleNamespace(hop_length=256, sample_rate=22050),
+    )
+    phonemes = torch.tensor([[1, 2, 3]], dtype=torch.long)
+    lengths = torch.tensor([3], dtype=torch.long)
+
+    def fake_predictions(encoded, mask, g=None, *, noise_scale_w=0.8):
+        assert noise_scale_w == 0.8
+        return (
+            torch.tensor([[[0.0, math.log(2.0), math.log(3.0)]]]),
+            torch.zeros((1, 1, 3)),
+        )
+
+    monkeypatch.setattr(model_g, "duration_log_predictions", fake_predictions)
+    oracle_attn = torch.zeros((1, 1, 6, 3))
+    oracle_attn[0, 0, 0:2, 0] = 1
+    oracle_attn[0, 0, 2:4, 1] = 1
+    oracle_attn[0, 0, 4:6, 2] = 1
+
+    trace = _duration_trace(
+        wrapper,
+        phonemes,
+        lengths,
+        oracle_attn=oracle_attn,
+    )
+
+    assert trace["mas"]["frames"] == [2, 2, 2]
+    assert trace["mas"]["cumulative_frames"] == [0, 2, 4, 6]
+    assert trace["sdp"]["frames"] == [1, 2, 3]
+    assert trace["deterministic_dp"]["frames"] == [1, 1, 1]
+    # Diagnostic default is production default: sdp_ratio=0 -> deterministic DP.
+    assert trace["blend"]["frames"] == [1, 1, 1]
+    assert trace["settings"]["sdp_seed"] == 84
+    assert trace["settings"]["sdp_noise_scale_w"] == 0.8
+    assert trace["settings"]["sdp_ratio"] == 0.0
+    assert len(trace["mas"]["milliseconds"]) == 3
+
+
+def test_duration_json_keeps_unicode_and_has_no_fake_mas(tmp_path, monkeypatch):
+    model_g = _model()
+    wrapper = SimpleNamespace(
+        model_g=model_g,
+        device=torch.device("cpu"),
+        hparams=SimpleNamespace(hop_length=256, sample_rate=22050),
+    )
+    phonemes = torch.tensor([[1, 2]], dtype=torch.long)
+    lengths = torch.tensor([2], dtype=torch.long)
+
+    def fake_predictions(encoded, mask, g=None, *, noise_scale_w=0.8):
+        return torch.zeros((1, 1, 2)), torch.zeros((1, 1, 2))
+
+    monkeypatch.setattr(model_g, "duration_log_predictions", fake_predictions)
+    trace = _duration_trace(wrapper, phonemes, lengths)
+    assert trace["mas"] is None
+
+    path = tmp_path / "probe.duration.json"
+    _write_duration_json(path, text="мир?", trace=trace)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["text"] == "мир?"
+    assert payload["mas"] is None
+    assert payload["deterministic_dp"]["frames"] == [1, 1]

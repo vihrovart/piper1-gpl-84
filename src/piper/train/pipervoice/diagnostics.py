@@ -13,6 +13,9 @@ from .latent_noise_sweeps import write_latent_noise_sweeps
 
 _LOGGER = logging.getLogger(__name__)
 _DIAGNOSTIC_SEEDS = (84, 85, 86)
+_DURATION_DIAGNOSTIC_SEED = 84
+_DURATION_DIAGNOSTIC_NOISE_SCALE_W = 0.8
+_DURATION_DIAGNOSTIC_SDP_RATIO = 0.0
 
 
 @contextmanager
@@ -62,6 +65,135 @@ def _log_audio(model, tag: str, audio: torch.Tensor) -> None:
 def _safe_name(value: str) -> str:
     """Return a filename-safe diagnostic label."""
     return "".join(char if char.isalnum() or char in "-_" else "_" for char in value)[:64]
+
+
+
+
+def _duration_frames_from_logw(logw: torch.Tensor, mask: torch.Tensor, *, length_scale: float = 1.0) -> torch.Tensor:
+    """Convert log-duration predictions to the exact frame counts used by VITS inference."""
+    frames = torch.ceil(torch.exp(logw) * mask * length_scale).long()
+    return frames.squeeze(0).squeeze(0).detach().cpu()
+
+
+def _duration_ms(frames: torch.Tensor, *, hop_length: int, sample_rate: int) -> list[float]:
+    """Convert duration frames to milliseconds using the model hop size."""
+    frame_ms = 1000.0 * float(hop_length) / float(sample_rate)
+    return [round(float(value) * frame_ms, 4) for value in frames.tolist()]
+
+
+def _cumulative_boundaries(frames: torch.Tensor) -> list[int]:
+    """Return cumulative frame boundaries including the zero origin."""
+    values = [0]
+    total = 0
+    for value in frames.tolist():
+        total += int(value)
+        values.append(total)
+    return values
+
+
+def _duration_trace(
+    model,
+    phonemes: torch.Tensor,
+    phoneme_lengths: torch.Tensor,
+    *,
+    speaker_id: torch.Tensor | None = None,
+    stress_ids: torch.Tensor | None = None,
+    word_position_ids: torch.Tensor | None = None,
+    oracle_attn: torch.Tensor | None = None,
+) -> dict:
+    """Build a reproducible MAS/SDP/DP/blend duration trace for one utterance."""
+    speaker_embedding = (
+        model.model_g.emb_g(speaker_id).unsqueeze(-1)
+        if model.model_g.n_speakers > 1
+        else None
+    )
+    with torch.inference_mode():
+        x, _m_p, _logs_p, x_mask = model.model_g.enc_p(
+            phonemes,
+            phoneme_lengths,
+            stress_ids=stress_ids,
+            word_position_ids=word_position_ids,
+        )
+        with _fixed_rng(model, _DURATION_DIAGNOSTIC_SEED):
+            logw_sdp, logw_det = model.model_g.duration_log_predictions(
+                x,
+                x_mask,
+                g=speaker_embedding,
+                noise_scale_w=_DURATION_DIAGNOSTIC_NOISE_SCALE_W,
+            )
+
+    sdp_frames = _duration_frames_from_logw(logw_sdp, x_mask)
+    if logw_det is None:
+        det_frames = None
+        blend_frames = sdp_frames.clone()
+    else:
+        det_frames = _duration_frames_from_logw(logw_det, x_mask)
+        blend_logw = (
+            logw_sdp * _DURATION_DIAGNOSTIC_SDP_RATIO
+            + logw_det * (1.0 - _DURATION_DIAGNOSTIC_SDP_RATIO)
+        )
+        blend_frames = _duration_frames_from_logw(blend_logw, x_mask)
+
+    mas_frames = None
+    if oracle_attn is not None:
+        mas_frames = (
+            oracle_attn.sum(dim=2)
+            .squeeze(0)
+            .squeeze(0)
+            .detach()
+            .cpu()
+            .round()
+            .to(torch.int64)
+        )
+
+    hop_length = int(model.hparams.hop_length)
+    sample_rate = int(model.hparams.sample_rate)
+
+    def pack(frames: torch.Tensor | None):
+        if frames is None:
+            return None
+        return {
+            "frames": [int(value) for value in frames.tolist()],
+            "milliseconds": _duration_ms(
+                frames, hop_length=hop_length, sample_rate=sample_rate
+            ),
+            "cumulative_frames": _cumulative_boundaries(frames),
+            "total_frames": int(frames.sum().item()),
+        }
+
+    return {
+        "phoneme_ids": [int(value) for value in phonemes.squeeze(0).detach().cpu().tolist()],
+        "stress_ids": (
+            [int(value) for value in stress_ids.squeeze(0).detach().cpu().tolist()]
+            if stress_ids is not None
+            else None
+        ),
+        "word_position_ids": (
+            [int(value) for value in word_position_ids.squeeze(0).detach().cpu().tolist()]
+            if word_position_ids is not None
+            else None
+        ),
+        "frame_ms": 1000.0 * float(hop_length) / float(sample_rate),
+        "sdp": pack(sdp_frames),
+        "deterministic_dp": pack(det_frames),
+        "blend": pack(blend_frames),
+        "mas": pack(mas_frames),
+        "settings": {
+            "sdp_seed": _DURATION_DIAGNOSTIC_SEED,
+            "sdp_noise_scale_w": _DURATION_DIAGNOSTIC_NOISE_SCALE_W,
+            "sdp_ratio": _DURATION_DIAGNOSTIC_SDP_RATIO,
+            "length_scale": 1.0,
+        },
+    }
+
+
+def _write_duration_json(path: Path, *, text: str | None, trace: dict) -> None:
+    """Persist one human-inspectable duration trace."""
+    payload = {"text": text, **trace}
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 
 def _probe_ids(model, text: str) -> list[int] | None:
@@ -146,6 +278,16 @@ def _write_probes(model, epoch: int, epoch_dir: Path) -> None:
             )
         safe_name = _safe_name(name)
         save_wav(normalize_audio(audio), probe_dir / f"{safe_name}.wav", model.hparams.sample_rate)
+        trace = _duration_trace(
+            model,
+            torch.LongTensor(ids).unsqueeze(0).to(model.device),
+            torch.LongTensor([len(ids)]).to(model.device),
+        )
+        _write_duration_json(
+            probe_dir / f"{safe_name}.duration.json",
+            text=text.strip(),
+            trace=trace,
+        )
         _log_audio(model, f"probe/{safe_name}", audio)
 
 
@@ -285,6 +427,21 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
             predicted_attn.sum(dim=2).squeeze(0).squeeze(0).detach().cpu().round().to(torch.int64)
         )
         duration_error = (predicted_durations - oracle_durations).abs()
+        duration_trace = _duration_trace(
+            model,
+            phonemes,
+            phoneme_lengths,
+            speaker_id=speaker_id,
+            stress_ids=stress_ids,
+            word_position_ids=word_position_ids,
+            oracle_attn=oracle_attn,
+        )
+        duration_filename = f"{prefix}_alignment.json"
+        _write_duration_json(
+            output_dir / duration_filename,
+            text=utterance.text,
+            trace=duration_trace,
+        )
         records.append(
             {
                 "index": index,
@@ -299,6 +456,7 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
                     "masked_mse": float(masked_difference.square().mean().item()),
                     "masked_max_abs": float(masked_difference.abs().max().item()),
                 },
+                "duration_trace": duration_filename,
                 "durations_frames": {
                     "oracle": oracle_durations.tolist(),
                     "predicted": predicted_durations.tolist(),
