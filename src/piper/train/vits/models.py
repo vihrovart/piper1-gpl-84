@@ -683,6 +683,7 @@ class SynthesizerTrn(nn.Module):
         gin_channels: int = 0,
         use_sdp: bool = True,
         use_text_features: bool = False,
+        dual_duration_predictor: bool = False,
     ):
 
         super().__init__()
@@ -707,6 +708,10 @@ class SynthesizerTrn(nn.Module):
 
         self.use_sdp = use_sdp
         self.use_text_features = use_text_features
+        self.dual_duration_predictor = dual_duration_predictor
+        if self.dual_duration_predictor and not self.use_sdp:
+            raise ValueError("dual_duration_predictor requires use_sdp=True")
+        self._last_duration_losses: dict[str, torch.Tensor] = {}
 
         self.enc_p = TextEncoder(
             n_vocab,
@@ -743,13 +748,23 @@ class SynthesizerTrn(nn.Module):
         )
 
         if use_sdp:
+            # Keep the historical `dp.*` state-dict namespace for SDP so old
+            # VITS1 checkpoints remain directly compatible.
             self.dp = StochasticDurationPredictor(
                 hidden_channels, 192, 3, 0.5, 4, gin_channels=gin_channels
+            )
+            self.dp_det = (
+                DurationPredictor(
+                    hidden_channels, 256, 3, 0.5, gin_channels=gin_channels
+                )
+                if dual_duration_predictor
+                else None
             )
         else:
             self.dp = DurationPredictor(
                 hidden_channels, 256, 3, 0.5, gin_channels=gin_channels
             )
+            self.dp_det = None
 
         if n_speakers > 1:
             self.emb_g = nn.Embedding(n_speakers, gin_channels)
@@ -809,15 +824,28 @@ class SynthesizerTrn(nn.Module):
             )
 
         w = attn.sum(2)
+        self._last_duration_losses = {}
         if self.use_sdp:
-            l_length = self.dp(x, x_mask, w, g=g)
-            l_length = l_length / torch.sum(x_mask)
+            l_length_sdp = self.dp(x, x_mask, w, g=g) / torch.sum(x_mask)
+            self._last_duration_losses["sdp"] = l_length_sdp
+            l_length = l_length_sdp
+
+            if self.dp_det is not None:
+                # Both predictors learn from the exact same MAS duration target.
+                logw_target = torch.log(w + 1e-6) * x_mask
+                logw_det = self.dp_det(x, x_mask, g=g)
+                l_length_det = torch.sum(
+                    (logw_det - logw_target) ** 2, [1, 2]
+                ) / torch.sum(x_mask)
+                self._last_duration_losses["det"] = l_length_det
+                l_length = l_length_sdp + l_length_det
         else:
-            logw_ = torch.log(w + 1e-6) * x_mask
+            logw_target = torch.log(w + 1e-6) * x_mask
             logw = self.dp(x, x_mask, g=g)
-            l_length = torch.sum((logw - logw_) ** 2, [1, 2]) / torch.sum(
+            l_length = torch.sum((logw - logw_target) ** 2, [1, 2]) / torch.sum(
                 x_mask
             )  # for averaging
+            self._last_duration_losses["det"] = l_length
 
         # expand prior
         m_p = torch.matmul(attn.squeeze(1), m_p.transpose(1, 2)).transpose(1, 2)
@@ -842,6 +870,28 @@ class SynthesizerTrn(nn.Module):
             (z_kl, z_p, m_p, logs_p, m_q, logs_q),
         )
 
+    def duration_loss_components(self) -> dict[str, torch.Tensor]:
+        """Return duration losses from the most recent training forward pass."""
+        return dict(self._last_duration_losses)
+
+    def duration_log_predictions(
+        self,
+        x,
+        x_mask,
+        g=None,
+        *,
+        noise_scale_w: float = 0.8,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return stochastic and deterministic log-duration predictions."""
+        if self.use_sdp:
+            logw_sdp = self.dp(
+                x, x_mask, g=g, reverse=True, noise_scale=noise_scale_w
+            )
+            logw_det = self.dp_det(x, x_mask, g=g) if self.dp_det is not None else None
+            return logw_sdp, logw_det
+
+        return self.dp(x, x_mask, g=g), None
+
     def infer(
         self,
         x,
@@ -850,6 +900,7 @@ class SynthesizerTrn(nn.Module):
         noise_scale=0.667,
         length_scale=1,
         noise_scale_w=0.8,
+        sdp_ratio=0.0,
         max_len=None,
         stress_ids=None,
         word_position_ids=None,
@@ -866,10 +917,17 @@ class SynthesizerTrn(nn.Module):
         else:
             g = None
 
-        if self.use_sdp:
-            logw = self.dp(x, x_mask, g=g, reverse=True, noise_scale=noise_scale_w)
+        if not 0.0 <= float(sdp_ratio) <= 1.0:
+            raise ValueError("sdp_ratio must be in [0, 1]")
+
+        logw_sdp, logw_det = self.duration_log_predictions(
+            x, x_mask, g=g, noise_scale_w=noise_scale_w
+        )
+        if logw_det is None:
+            # Legacy topology: preserve the historical selected predictor.
+            logw = logw_sdp
         else:
-            logw = self.dp(x, x_mask, g=g)
+            logw = logw_sdp * sdp_ratio + logw_det * (1.0 - sdp_ratio)
         w = torch.exp(logw) * x_mask * length_scale
         w_ceil = torch.ceil(w)
         y_lengths = torch.clamp_min(torch.sum(w_ceil, [1, 2]), 1).long()

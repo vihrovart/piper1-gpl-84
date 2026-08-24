@@ -75,6 +75,8 @@ class ModelConfig:
     use_spectral_norm: bool = False
     gin_channels: int = 0  # single speaker
     use_sdp: bool = True  # StochasticDurationPredictor
+    dual_duration_predictor: bool = False
+    sdp_ratio: float = 0.0
     segment_size: int = 8192
 
     @property

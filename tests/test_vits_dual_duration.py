@@ -1,0 +1,110 @@
+import torch
+import pytest
+
+from piper.train.vits.models import SynthesizerTrn
+
+
+def _model(*, dual: bool = True) -> SynthesizerTrn:
+    return SynthesizerTrn(
+        n_vocab=32,
+        spec_channels=5,
+        segment_size=4,
+        inter_channels=8,
+        hidden_channels=8,
+        filter_channels=16,
+        n_heads=2,
+        n_layers=1,
+        kernel_size=3,
+        p_dropout=0.0,
+        resblock="2",
+        resblock_kernel_sizes=(3,),
+        resblock_dilation_sizes=((1, 2),),
+        upsample_rates=(2,),
+        upsample_initial_channel=16,
+        upsample_kernel_sizes=(4,),
+        n_speakers=1,
+        gin_channels=0,
+        use_sdp=True,
+        dual_duration_predictor=dual,
+    )
+
+
+def test_dual_duration_keeps_historical_sdp_namespace():
+    model = _model()
+    keys = model.state_dict().keys()
+    assert any(key.startswith("dp.") for key in keys)
+    assert any(key.startswith("dp_det.") for key in keys)
+    assert not any(key.startswith("sdp.") for key in keys)
+
+
+def test_sdp_ratio_selects_and_blends_log_duration(monkeypatch):
+    model = _model()
+    model.eval()
+    x = torch.tensor([[1, 2, 3]], dtype=torch.long)
+    lengths = torch.tensor([3], dtype=torch.long)
+
+    # Avoid depending on stochastic predictor internals: exercise the exact
+    # blend contract at infer() by replacing the prediction helper.
+    def fake_predictions(encoded, mask, g=None, *, noise_scale_w=0.8):
+        shape = (encoded.size(0), 1, encoded.size(2))
+        return torch.full(shape, 2.0), torch.full(shape, 0.0)
+
+    monkeypatch.setattr(model, "duration_log_predictions", fake_predictions)
+
+    captured = []
+    commons = __import__(
+        "piper.train.vits.commons", fromlist=["generate_path"]
+    )
+    original_generate_path = commons.generate_path
+
+    def capture_path(duration, mask):
+        captured.append(duration.detach().clone())
+        return original_generate_path(duration, mask)
+
+    monkeypatch.setattr(commons, "generate_path", capture_path)
+
+    torch.manual_seed(1)
+    model.infer(x, lengths, noise_scale=0.0, sdp_ratio=0.0)
+    dp_frames = captured[-1]
+    torch.manual_seed(1)
+    model.infer(x, lengths, noise_scale=0.0, sdp_ratio=1.0)
+    sdp_frames = captured[-1]
+    torch.manual_seed(1)
+    model.infer(x, lengths, noise_scale=0.0, sdp_ratio=0.5)
+    blend_frames = captured[-1]
+
+    assert torch.all(dp_frames == 1)       # ceil(exp(0))
+    assert torch.all(sdp_frames == 8)      # ceil(exp(2))
+    assert torch.all(blend_frames == 3)    # ceil(exp(1))
+
+
+def test_sdp_ratio_range_is_validated():
+    model = _model()
+    x = torch.tensor([[1, 2]], dtype=torch.long)
+    lengths = torch.tensor([2], dtype=torch.long)
+    with pytest.raises(ValueError, match="sdp_ratio"):
+        model.infer(x, lengths, sdp_ratio=1.1)
+
+
+def test_dual_duration_requires_sdp():
+    with pytest.raises(ValueError, match="requires use_sdp"):
+        SynthesizerTrn(
+            n_vocab=16,
+            spec_channels=5,
+            segment_size=4,
+            inter_channels=8,
+            hidden_channels=8,
+            filter_channels=16,
+            n_heads=2,
+            n_layers=1,
+            kernel_size=3,
+            p_dropout=0.0,
+            resblock="2",
+            resblock_kernel_sizes=(3,),
+            resblock_dilation_sizes=((1, 2),),
+            upsample_rates=(2,),
+            upsample_initial_channel=16,
+            upsample_kernel_sizes=(4,),
+            use_sdp=False,
+            dual_duration_predictor=True,
+        )

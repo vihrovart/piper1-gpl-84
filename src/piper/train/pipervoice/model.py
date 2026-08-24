@@ -217,41 +217,80 @@ class PiperVoiceVitsModel(VitsModel):
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
         """Record discriminator topology required for safe optimizer restoration."""
-        checkpoint["piperVoice_model_layout"] = {"use_mrd": self.model_mrd is not None}
+        checkpoint["piperVoice_model_layout"] = {
+            "use_mrd": self.model_mrd is not None,
+            "dual_duration_predictor": self.model_g.dp_det is not None,
+        }
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
-        """Initialize/remove MRD weights and optimizer state on topology changes."""
+        """Adapt optional-module state and reset incompatible optimizer state."""
         source_layout = checkpoint.get("piperVoice_model_layout", {})
         state_dict = checkpoint.get("state_dict")
-        source_use_mrd = source_layout.get("use_mrd") if isinstance(source_layout, dict) else None
-        if source_use_mrd is None and isinstance(state_dict, dict):
-            source_use_mrd = any(key.startswith("model_mrd.") for key in state_dict)
-        target_use_mrd = self.model_mrd is not None
-        if source_use_mrd == target_use_mrd:
-            return
         if not isinstance(state_dict, dict):
             return
-        if target_use_mrd:
-            for key, value in self.state_dict().items():
-                if key.startswith("model_mrd."):
-                    state_dict.setdefault(key, value)
-        else:
-            for key in tuple(state_dict):
-                if key.startswith("model_mrd."):
-                    state_dict.pop(key)
-        checkpoint["optimizer_states"] = []
-        checkpoint["lr_schedulers"] = []
-        _LOGGER.warning(
-            "[resume] Discriminator topology changed (checkpoint use_mrd=%s, current use_mrd=%s); reset optimizer and scheduler state.",
-            source_use_mrd,
-            target_use_mrd,
+
+        source_use_mrd = (
+            source_layout.get("use_mrd") if isinstance(source_layout, dict) else None
         )
+        if source_use_mrd is None:
+            source_use_mrd = any(key.startswith("model_mrd.") for key in state_dict)
+        target_use_mrd = self.model_mrd is not None
+
+        source_dual_dp = (
+            source_layout.get("dual_duration_predictor")
+            if isinstance(source_layout, dict)
+            else None
+        )
+        if source_dual_dp is None:
+            source_dual_dp = any(key.startswith("model_g.dp_det.") for key in state_dict)
+        target_dual_dp = self.model_g.dp_det is not None
+
+        topology_changed = False
+        current_state = self.state_dict()
+
+        if source_use_mrd != target_use_mrd:
+            topology_changed = True
+            if target_use_mrd:
+                for key, value in current_state.items():
+                    if key.startswith("model_mrd."):
+                        state_dict.setdefault(key, value)
+            else:
+                for key in tuple(state_dict):
+                    if key.startswith("model_mrd."):
+                        state_dict.pop(key)
+
+        if source_dual_dp != target_dual_dp:
+            topology_changed = True
+            if target_dual_dp:
+                for key, value in current_state.items():
+                    if key.startswith("model_g.dp_det."):
+                        state_dict.setdefault(key, value)
+            else:
+                for key in tuple(state_dict):
+                    if key.startswith("model_g.dp_det."):
+                        state_dict.pop(key)
+
+        if topology_changed:
+            checkpoint["optimizer_states"] = []
+            checkpoint["lr_schedulers"] = []
+            _LOGGER.warning(
+                "[resume] Model topology changed (MRD %s->%s, dual-DP %s->%s); "
+                "reset optimizer and scheduler state.",
+                source_use_mrd,
+                target_use_mrd,
+                source_dual_dp,
+                target_dual_dp,
+            )
 
     def _apply_module_freezes(self) -> None:
         """Freeze requested generator modules and all configured discriminators."""
         targets = {
             "enc_p": (self.model_g.enc_p,),
-            "dp": (self.model_g.dp,),
+            "dp": tuple(
+                module
+                for module in (self.model_g.dp, self.model_g.dp_det)
+                if module is not None
+            ),
             "enc_q": (self.model_g.enc_q,),
             "flow": (self.model_g.flow,),
             "dec": (self.model_g.dec,),
@@ -296,15 +335,25 @@ class PiperVoiceVitsModel(VitsModel):
         """Build stable, named generator optimizer groups."""
         targets = {
             "enc_p": self.model_g.enc_p,
-            "dp": self.model_g.dp,
+            "dp": (self.model_g.dp, self.model_g.dp_det),
             "enc_q": self.model_g.enc_q,
             "flow": self.model_g.flow,
             "dec": self.model_g.dec,
         }
         seen = set()
         groups = []
-        for name, module in targets.items():
-            params = list(module.parameters())
+        for name, module_or_modules in targets.items():
+            modules = (
+                module_or_modules
+                if isinstance(module_or_modules, tuple)
+                else (module_or_modules,)
+            )
+            params = [
+                parameter
+                for module in modules
+                if module is not None
+                for parameter in module.parameters()
+            ]
             seen.update(id(parameter) for parameter in params)
             groups.append(
                 {"name": name, "params": params, "lr": self._module_lr(name, self.hparams.learning_rate)}

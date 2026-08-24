@@ -63,6 +63,8 @@ class VitsModel(L.LightningModule):
         gin_channels: int = 0,
         use_sdp: bool = True,
         use_text_features: bool = False,
+        dual_duration_predictor: bool = False,
+        sdp_ratio: float = 0.0,
         segment_size: int = 8192,
         # Multi-Resolution STFT Discriminator (UnivNet/Vocos-style). Training-
         # only: sharpens spectral detail the period discriminators miss, at
@@ -126,6 +128,11 @@ class VitsModel(L.LightningModule):
             raise ValueError("Upsample rates do not match hop length")
 
         # Need to use manual optimization because we have multiple optimizers
+        if not 0.0 <= float(self.hparams.sdp_ratio) <= 1.0:
+            raise ValueError("sdp_ratio must be in [0, 1]")
+        if self.hparams.dual_duration_predictor and not self.hparams.use_sdp:
+            raise ValueError("dual_duration_predictor requires use_sdp=True")
+
         self.automatic_optimization = False
 
         self.batch_size = batch_size
@@ -161,6 +168,7 @@ class VitsModel(L.LightningModule):
             gin_channels=self.hparams.gin_channels,
             use_sdp=self.hparams.use_sdp,
             use_text_features=self.hparams.use_text_features,
+            dual_duration_predictor=self.hparams.dual_duration_predictor,
         )
         self.model_d = MultiPeriodDiscriminator(
             use_spectral_norm=self.hparams.use_spectral_norm
@@ -196,6 +204,7 @@ class VitsModel(L.LightningModule):
             noise_scale=noise_scale,
             length_scale=length_scale,
             noise_scale_w=noise_scale_w,
+            sdp_ratio=self.hparams.sdp_ratio,
             sid=sid,
             stress_ids=stress_ids,
             word_position_ids=word_position_ids,
@@ -233,6 +242,8 @@ class VitsModel(L.LightningModule):
             stress_ids=stress_ids,
             word_position_ids=word_position_ids,
         )
+
+        duration_components = self.model_g.duration_loss_components()
 
         # Mel/STFT must run in fp32: cuFFT does not support bf16, and a stable
         # mel L1 wants full precision anyway. Disable autocast and cast the
@@ -325,6 +336,10 @@ class VitsModel(L.LightningModule):
             "gen": loss_gen.detach(),
             "disc": loss_disc.detach(),
         }
+        if "sdp" in duration_components:
+            metrics["dur_sdp"] = torch.sum(duration_components["sdp"].float()).detach()
+        if "det" in duration_components:
+            metrics["dur_det"] = torch.sum(duration_components["det"].float()).detach()
         if self.model_mrd is not None:
             metrics["mrd_gen"] = loss_mrd_gen.detach()
             metrics["mrd_fm"] = loss_mrd_fm.detach()
