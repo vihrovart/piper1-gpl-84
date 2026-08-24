@@ -18,12 +18,14 @@ _LOGGER = logging.getLogger("piper_train.infer")
 
 
 def _compile_v4_text(text: str, phoneme_id_map):
-    """Compile text with the project's single ru_ipa_stress_v4 frontend."""
-    from src.phonemizer.ipa_v4 import IPAPhonemizerV4
-    from src.phonemizer.sequence_compiler import compile_logical_units
+    """Compile text through the project's one public V4 frontend entry point."""
+    from src.phonemizer.sequence_compiler import compile_v4_text
 
-    logical = IPAPhonemizerV4(require_stress=False).logicalize(text)
-    return compile_logical_units(logical, id_map=phoneme_id_map)
+    return compile_v4_text(
+        text,
+        require_stress=False,
+        id_map=phoneme_id_map,
+    )
 
 
 def main() -> None:

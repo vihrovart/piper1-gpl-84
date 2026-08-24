@@ -26,8 +26,9 @@ def test_onnx_export_has_explicit_v4_runtime_inputs():
 
 def test_torch_inference_uses_single_v4_compiler_and_runtime_ratio():
     source = _source("src/piper/train/infer_torch.py")
-    assert "IPAPhonemizerV4" in source
-    assert "compile_logical_units" in source
+    assert "compile_v4_text" in source
+    assert "IPAPhonemizerV4" not in source
+    assert "compile_logical_units" not in source
     assert "stress_ids=stress_ids" in source
     assert "word_position_ids=word_position_ids" in source
     assert "sdp_ratio=args.sdp_ratio" in source

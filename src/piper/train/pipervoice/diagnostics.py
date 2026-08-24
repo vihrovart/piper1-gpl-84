@@ -270,55 +270,29 @@ def _reverse_symbols(model, phonemes: torch.Tensor) -> list[str] | None:
 
 
 def _probe_inputs(model, text: str):
-    """Compile a text probe using the same logical V4 frontend as dataset preparation."""
+    """Compile a text probe through the same public V4 entry point as training/runtime."""
     config = getattr(getattr(model.trainer, "datamodule", None), "piper_config", None)
     if config is None:
         return None
+    if not getattr(model.model_g, "use_text_features", False):
+        raise RuntimeError("probe diagnostics require the V4 text-feature model contract")
+
     try:
-        if getattr(model.model_g, "use_text_features", False):
-            from src.phonemizer.ipa_v4 import IPAPhonemizerV4
-            from src.phonemizer.sequence_compiler import compile_logical_units
+        from src.phonemizer.sequence_compiler import compile_v4_text
 
-            logical = IPAPhonemizerV4(require_stress=False).logicalize(text)
-            compiled = compile_logical_units(logical, id_map=config.phoneme_id_map)
-            return {
-                "phoneme_ids": list(compiled.phone_ids),
-                "stress_ids": list(compiled.stress_ids),
-                "word_position_ids": list(compiled.word_position_ids),
-                "symbols": list(compiled.symbols),
-            }
-
-        # Legacy non-feature mode is kept only for the existing project tools.
-        phoneme_type = getattr(config.phoneme_type, "value", config.phoneme_type)
-        if phoneme_type == "pinyin":
-            from piper.phonemize_chinese import ChinesePhonemizer, phonemes_to_ids
-
-            phonemes = ChinesePhonemizer(model_dir=Path.cwd() / "local" / "g2pW").phonemize(text)
-            ids = [phoneme_id for sentence in phonemes for phoneme_id in phonemes_to_ids(sentence)]
-        elif phoneme_type == "hebrew":
-            from piper.phoneme_ids import phonemes_to_ids
-            from piper.phonemize_hebrew import HebrewPhonemizer
-
-            phonemes = HebrewPhonemizer().phonemize(text)
-            ids = [
-                phoneme_id
-                for sentence in phonemes
-                for phoneme_id in phonemes_to_ids(sentence, id_map=config.phoneme_id_map)
-            ]
-        else:
-            from src.phonemizer.ipa_v2 import IPAPhonemizerV2
-            from piper.phoneme_ids import phonemes_to_ids
-
-            phonemes = IPAPhonemizerV2(require_stress=False).phonemize(text)
-            ids = phonemes_to_ids(phonemes, id_map=config.phoneme_id_map)
+        compiled = compile_v4_text(
+            text,
+            require_stress=False,
+            id_map=config.phoneme_id_map,
+        )
         return {
-            "phoneme_ids": ids,
-            "stress_ids": None,
-            "word_position_ids": None,
-            "symbols": None,
+            "phoneme_ids": list(compiled.phone_ids),
+            "stress_ids": list(compiled.stress_ids),
+            "word_position_ids": list(compiled.word_position_ids),
+            "symbols": list(compiled.symbols),
         }
     except Exception as exc:
-        _LOGGER.warning("[probe] Phonemization failed for %r: %s", text, exc)
+        _LOGGER.warning("[probe] V4 compilation failed for %r: %s", text, exc)
         return None
 
 
