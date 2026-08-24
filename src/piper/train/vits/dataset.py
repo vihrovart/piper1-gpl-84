@@ -38,11 +38,14 @@ class CachedUtterance:
     audio_spec_path: Path
     text: Optional[str] = None
     speaker_id: Optional[int] = None
+    stress_ids_path: Optional[Path] = None
+    word_position_ids_path: Optional[Path] = None
 
 
 class DatasetType(str, Enum):
     TEXT = "text"
     PHONEME_IDS = "phoneme_ids"
+    PHONEME_FEATURES = "phoneme_features"
 
 
 class VitsDataModule(L.LightningDataModule):
@@ -585,6 +588,8 @@ class UtteranceTensors:
     audio_norm: FloatTensor
     speaker_id: Optional[LongTensor] = None
     text: Optional[str] = None
+    stress_ids: Optional[LongTensor] = None
+    word_position_ids: Optional[LongTensor] = None
 
     @property
     def spec_length(self) -> int:
@@ -600,6 +605,8 @@ class Batch:
     audios: FloatTensor
     audio_lengths: LongTensor
     speaker_ids: Optional[LongTensor] = None
+    stress_ids: Optional[LongTensor] = None
+    word_position_ids: Optional[LongTensor] = None
 
 
 class VitsDataset(Dataset):
@@ -619,6 +626,16 @@ class VitsDataset(Dataset):
                 LongTensor([utt.speaker_id]) if utt.speaker_id is not None else None
             ),
             text=utt.text,
+            stress_ids=(
+                torch.load(utt.stress_ids_path)
+                if utt.stress_ids_path is not None
+                else None
+            ),
+            word_position_ids=(
+                torch.load(utt.word_position_ids_path)
+                if utt.word_position_ids_path is not None
+                else None
+            ),
         )
 
 
@@ -654,6 +671,23 @@ class UtteranceCollate:
             if self.is_multispeaker:
                 assert utt.speaker_id is not None, "Missing speaker id"
 
+        feature_presence = [
+            (utt.stress_ids is not None, utt.word_position_ids is not None)
+            for utt in utterances
+        ]
+        if any(stress != word_position for stress, word_position in feature_presence):
+            raise ValueError("stress_ids and word_position_ids must be present together")
+        has_text_features = all(stress and word_position for stress, word_position in feature_presence)
+        if has_text_features:
+            for utt in utterances:
+                assert utt.stress_ids is not None
+                assert utt.word_position_ids is not None
+                phoneme_length = utt.phoneme_ids.size(0)
+                if utt.stress_ids.size(0) != phoneme_length or utt.word_position_ids.size(0) != phoneme_length:
+                    raise ValueError("text feature streams must match phoneme_ids length")
+        elif any(stress or word_position for stress, word_position in feature_presence):
+            raise ValueError("text feature streams must be present for every utterance in a batch")
+
         # Audio cannot be smaller than segment size (8192)
         max_audio_length = max(max_audio_length, self.segment_size)
 
@@ -665,6 +699,12 @@ class UtteranceCollate:
         phonemes_padded.zero_()
         spec_padded.zero_()
         audio_padded.zero_()
+
+        stress_padded: Optional[LongTensor] = None
+        word_position_padded: Optional[LongTensor] = None
+        if has_text_features:
+            stress_padded = LongTensor(num_utterances, max_phonemes_length).zero_()
+            word_position_padded = LongTensor(num_utterances, max_phonemes_length).zero_()
 
         phoneme_lengths = LongTensor(num_utterances)
         spec_lengths = LongTensor(num_utterances)
@@ -686,6 +726,11 @@ class UtteranceCollate:
 
             phonemes_padded[utt_idx, :phoneme_length] = utt.phoneme_ids
             phoneme_lengths[utt_idx] = phoneme_length
+            if has_text_features:
+                assert stress_padded is not None and word_position_padded is not None
+                assert utt.stress_ids is not None and utt.word_position_ids is not None
+                stress_padded[utt_idx, :phoneme_length] = utt.stress_ids
+                word_position_padded[utt_idx, :phoneme_length] = utt.word_position_ids
 
             spec_padded[utt_idx, :, :spec_length] = utt.spectrogram
             spec_lengths[utt_idx] = spec_length
@@ -705,4 +750,6 @@ class UtteranceCollate:
             audios=audio_padded,
             audio_lengths=audio_lengths,
             speaker_ids=speaker_ids,
+            stress_ids=stress_padded,
+            word_position_ids=word_position_padded,
         )

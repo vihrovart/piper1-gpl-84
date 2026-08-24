@@ -124,6 +124,12 @@ def _write_probes(model, epoch: int, epoch_dir: Path) -> None:
         return
     if not isinstance(probes, dict):
         return
+    if getattr(model.model_g, "use_text_features", False):
+        _LOGGER.warning(
+            "[probe] Skipping text-only probes until the logical feature compiler "
+            "is connected to inference"
+        )
+        return
     probe_dir = epoch_dir / "probe"
     probe_dir.mkdir(exist_ok=True)
     for name, text in probes.items():
@@ -158,6 +164,16 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
         spectrogram = utterance.spectrogram.unsqueeze(0).to(model.device)
         spectrogram_lengths = torch.LongTensor([utterance.spectrogram.size(1)]).to(model.device)
         speaker_id = utterance.speaker_id.to(model.device) if utterance.speaker_id is not None else None
+        stress_ids = (
+            utterance.stress_ids.unsqueeze(0).to(model.device)
+            if utterance.stress_ids is not None
+            else None
+        )
+        word_position_ids = (
+            utterance.word_position_ids.unsqueeze(0).to(model.device)
+            if utterance.word_position_ids is not None
+            else None
+        )
         speaker_embedding = model.model_g.emb_g(speaker_id).unsqueeze(-1) if model.model_g.n_speakers > 1 else None
         with torch.inference_mode():
             # B: posterior sample with a fixed seed. C and D reuse that exact z.
@@ -176,9 +192,20 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
             # E: use the monotonic alignment learned from real audio as oracle durations.
             with _fixed_rng(model, _DIAGNOSTIC_SEEDS[0]):
                 _unused, _loss, oracle_attn, _slice, _x_mask, oracle_mask, _latent = model.model_g(
-                    phonemes, phoneme_lengths, spectrogram, spectrogram_lengths, speaker_id
+                    phonemes,
+                    phoneme_lengths,
+                    spectrogram,
+                    spectrogram_lengths,
+                    speaker_id,
+                    stress_ids=stress_ids,
+                    word_position_ids=word_position_ids,
                 )
-            _x, prior_mean, prior_logs, _prior_mask = model.model_g.enc_p(phonemes, phoneme_lengths)
+            _x, prior_mean, prior_logs, _prior_mask = model.model_g.enc_p(
+                phonemes,
+                phoneme_lengths,
+                stress_ids=stress_ids,
+                word_position_ids=word_position_ids,
+            )
             oracle_prior_mean = torch.matmul(
                 oracle_attn.squeeze(1), prior_mean.transpose(1, 2)
             ).transpose(1, 2)
@@ -198,6 +225,8 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
                 noise_scale=0.0,
                 length_scale=1.0,
                 noise_scale_w=0.0,
+                stress_ids=stress_ids,
+                word_position_ids=word_position_ids,
             )
             default_audios = {}
             for seed in _DIAGNOSTIC_SEEDS:
@@ -209,6 +238,8 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
                         noise_scale=0.667,
                         length_scale=1.0,
                         noise_scale_w=0.8,
+                        stress_ids=stress_ids,
+                        word_position_ids=word_position_ids,
                     )
                 default_audios[f"G_full_default_seed_{seed}"] = default_audio
         target_audio = utterance.audio_norm.to(model.device)

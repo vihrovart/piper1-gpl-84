@@ -62,6 +62,7 @@ class VitsModel(L.LightningModule):
         use_spectral_norm: bool = False,
         gin_channels: int = 0,
         use_sdp: bool = True,
+        use_text_features: bool = False,
         segment_size: int = 8192,
         # Multi-Resolution STFT Discriminator (UnivNet/Vocos-style). Training-
         # only: sharpens spectral detail the period discriminators miss, at
@@ -159,6 +160,7 @@ class VitsModel(L.LightningModule):
             n_speakers=self.hparams.num_speakers,
             gin_channels=self.hparams.gin_channels,
             use_sdp=self.hparams.use_sdp,
+            use_text_features=self.hparams.use_text_features,
         )
         self.model_d = MultiPeriodDiscriminator(
             use_spectral_norm=self.hparams.use_spectral_norm
@@ -176,7 +178,15 @@ class VitsModel(L.LightningModule):
         if mos_metric and (mos_metric.lower() != "none"):
             self._mos_predictor = MosPredictor(mos_metric.lower())
 
-    def forward(self, text, text_lengths, scales, sid=None):
+    def forward(
+        self,
+        text,
+        text_lengths,
+        scales,
+        sid=None,
+        stress_ids=None,
+        word_position_ids=None,
+    ):
         noise_scale = scales[0]
         length_scale = scales[1]
         noise_scale_w = scales[2]
@@ -187,6 +197,8 @@ class VitsModel(L.LightningModule):
             length_scale=length_scale,
             noise_scale_w=noise_scale_w,
             sid=sid,
+            stress_ids=stress_ids,
+            word_position_ids=word_position_ids,
         )
 
         return audio
@@ -202,6 +214,8 @@ class VitsModel(L.LightningModule):
             batch.spectrogram_lengths,
             batch.speaker_ids if batch.speaker_ids is not None else None,
         )
+        stress_ids = batch.stress_ids
+        word_position_ids = batch.word_position_ids
         (
             y_hat,
             l_length,
@@ -210,7 +224,15 @@ class VitsModel(L.LightningModule):
             _x_mask,
             z_mask,
             (_z, z_p, m_p, logs_p, _m_q, logs_q),
-        ) = self.model_g(x, x_lengths, spec, spec_lengths, speaker_ids)
+        ) = self.model_g(
+            x,
+            x_lengths,
+            spec,
+            spec_lengths,
+            speaker_ids,
+            stress_ids=stress_ids,
+            word_position_ids=word_position_ids,
+        )
 
         # Mel/STFT must run in fp32: cuFFT does not support bf16, and a stable
         # mel L1 wants full precision anyway. Disable autocast and cast the
@@ -374,8 +396,25 @@ class VitsModel(L.LightningModule):
                 if test_utt.speaker_id is not None
                 else None
             )
+            stress_ids = (
+                test_utt.stress_ids.unsqueeze(0).to(self.device)
+                if test_utt.stress_ids is not None
+                else None
+            )
+            word_position_ids = (
+                test_utt.word_position_ids.unsqueeze(0).to(self.device)
+                if test_utt.word_position_ids is not None
+                else None
+            )
             with torch.inference_mode():
-                test_audio = self(text, text_lengths, scales, sid=sid).detach()
+                test_audio = self(
+                    text,
+                    text_lengths,
+                    scales,
+                    sid=sid,
+                    stress_ids=stress_ids,
+                    word_position_ids=word_position_ids,
+                ).detach()
 
             # Score perceptual quality on the raw (un-normalized) audio.
             if mos_enabled:

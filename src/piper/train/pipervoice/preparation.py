@@ -23,6 +23,23 @@ _WORKER_VAD: Optional[SileroVoiceActivityDetector] = None
 _WORKER_PHONEMIZER: Optional[EspeakPhonemizer] = None
 
 
+def _feature_manifest_fields(row: list[str]) -> tuple[str, str, str, str]:
+    """Return text and synchronized feature columns from a feature manifest row."""
+    if len(row) < 5:
+        raise ValueError(
+            "phoneme_features rows must end with "
+            "text|phoneme_ids|stress_ids|word_position_ids"
+        )
+    return row[-4], row[-3], row[-2], row[-1]
+
+
+def _parse_id_stream(value: str, *, name: str) -> list[int]:
+    try:
+        return [int(item) for item in value.split()]
+    except ValueError as exc:
+        raise ValueError(f"invalid {name} integer stream: {value!r}") from exc
+
+
 def stable_cache_id(utterance_id: str, text: str, speaker_id: int | None) -> str:
     """Return a cache key independent of manifest order and split placement."""
     digest = hashlib.sha256()
@@ -99,20 +116,57 @@ def process_utterance(args: tuple) -> bool:
         audio_path = audio_dir / f"{utterance_id}.wav"
     if not audio_path.exists():
         return False
-    text = row[-2] if dataset_type == DatasetType.PHONEME_IDS else row[-1]
-    cache_id = stable_cache_id(utterance_id, text, speaker_id)
-    required_paths = (
+    if dataset_type == DatasetType.PHONEME_FEATURES:
+        text, phoneme_ids_str, stress_ids_str, word_position_ids_str = _feature_manifest_fields(row)
+        cache_payload = "|".join(
+            (text, phoneme_ids_str, stress_ids_str, word_position_ids_str)
+        )
+    else:
+        text = row[-2] if dataset_type == DatasetType.PHONEME_IDS else row[-1]
+        cache_payload = text
+
+    cache_id = stable_cache_id(utterance_id, cache_payload, speaker_id)
+    required_paths = [
         cache_dir / f"{cache_id}.phonemes.pt",
         cache_dir / f"{cache_id}.audio.pt",
         cache_dir / f"{cache_id}.spec.pt",
-    )
+    ]
+    if dataset_type == DatasetType.PHONEME_FEATURES:
+        required_paths.extend(
+            [
+                cache_dir / f"{cache_id}.stress.pt",
+                cache_dir / f"{cache_id}.word_positions.pt",
+            ]
+        )
     if all(path.exists() for path in required_paths):
         return True
     text_path = cache_dir / f"{cache_id}.txt"
     text_path.write_text(text, encoding="utf-8")
 
     phoneme_ids_path = cache_dir / f"{cache_id}.phonemes.pt"
-    if dataset_type == DatasetType.PHONEME_IDS:
+    if dataset_type == DatasetType.PHONEME_FEATURES:
+        phoneme_ids = _parse_id_stream(phoneme_ids_str, name="phoneme_ids")
+        stress_ids = _parse_id_stream(stress_ids_str, name="stress_ids")
+        word_position_ids = _parse_id_stream(
+            word_position_ids_str, name="word_position_ids"
+        )
+        stream_lengths = {len(phoneme_ids), len(stress_ids), len(word_position_ids)}
+        if len(stream_lengths) != 1:
+            raise ValueError(
+                "phoneme_ids, stress_ids and word_position_ids must have identical lengths"
+            )
+        if not phoneme_ids:
+            raise ValueError("phoneme_features streams must not be empty")
+        if any(value not in (0, 1) for value in stress_ids):
+            raise ValueError("stress_ids values must be in [0, 1]")
+        if any(value not in (0, 1, 2, 3, 4) for value in word_position_ids):
+            raise ValueError("word_position_ids values must be in [0, 4]")
+        torch.save(torch.LongTensor(stress_ids), cache_dir / f"{cache_id}.stress.pt")
+        torch.save(
+            torch.LongTensor(word_position_ids),
+            cache_dir / f"{cache_id}.word_positions.pt",
+        )
+    elif dataset_type == DatasetType.PHONEME_IDS:
         phoneme_ids = [int(value) for value in row[-1].split()]
     else:
         if phoneme_type == PhonemeType.TEXT:

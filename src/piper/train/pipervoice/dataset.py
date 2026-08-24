@@ -16,6 +16,20 @@ from torch.utils.data import DataLoader, Dataset, random_split
 from .preparation import initialize_worker, process_utterance, stable_cache_id
 
 
+def _manifest_text_and_cache_payload(row: list[str], dataset_type: DatasetType) -> tuple[str, str]:
+    if dataset_type == DatasetType.PHONEME_FEATURES:
+        if len(row) < 5:
+            raise ValueError(
+                "phoneme_features rows must end with "
+                "text|phoneme_ids|stress_ids|word_position_ids"
+            )
+        text = row[-4]
+        return text, "|".join(row[-4:])
+    if dataset_type == DatasetType.PHONEME_IDS:
+        return row[-2], row[-2]
+    return row[-1], row[-1]
+
+
 class PiperVoiceVitsDataModule(VitsDataModule):
     """Upstream data module extended with piperVoice deterministic splits."""
 
@@ -84,8 +98,10 @@ class PiperVoiceVitsDataModule(VitsDataModule):
             with open(manifest, "r", encoding="utf-8") as csv_file:
                 for row in csv.reader(csv_file, delimiter="|"):
                     speaker_id = speaker_ids.get(row[1]) if self.is_multispeaker else None
-                    text = row[-2] if self.dataset_type == DatasetType.PHONEME_IDS else row[-1]
-                    cache_id = stable_cache_id(row[0], text, speaker_id)
+                    _text, cache_payload = _manifest_text_and_cache_payload(
+                        row, self.dataset_type
+                    )
+                    cache_id = stable_cache_id(row[0], cache_payload, speaker_id)
                     if cache_id in seen:
                         continue
                     seen.add(cache_id)
@@ -109,12 +125,47 @@ class PiperVoiceVitsDataModule(VitsDataModule):
             utterances = []
             for row in csv.reader(manifest.read_text(encoding="utf-8").splitlines(), delimiter="|"):
                 speaker_id = self.piper_config.speaker_id_map.get(row[1]) if self.is_multispeaker else None
-                text = row[-2] if self.dataset_type == DatasetType.PHONEME_IDS else row[-1]
-                cache_id = stable_cache_id(row[0], text, speaker_id)
-                paths = (self.cache_dir / f"{cache_id}.phonemes.pt", self.cache_dir / f"{cache_id}.audio.pt", self.cache_dir / f"{cache_id}.spec.pt")
-                if all(path.exists() for path in paths):
+                _text, cache_payload = _manifest_text_and_cache_payload(
+                    row, self.dataset_type
+                )
+                cache_id = stable_cache_id(row[0], cache_payload, speaker_id)
+                paths = (
+                    self.cache_dir / f"{cache_id}.phonemes.pt",
+                    self.cache_dir / f"{cache_id}.audio.pt",
+                    self.cache_dir / f"{cache_id}.spec.pt",
+                )
+                feature_paths = (
+                    self.cache_dir / f"{cache_id}.stress.pt",
+                    self.cache_dir / f"{cache_id}.word_positions.pt",
+                )
+                required_paths = list(paths)
+                if self.dataset_type == DatasetType.PHONEME_FEATURES:
+                    required_paths.extend(feature_paths)
+                if all(path.exists() for path in required_paths):
                     text_path = self.cache_dir / f"{cache_id}.txt"
-                    utterances.append(CachedUtterance(*paths, text_path.read_text(encoding="utf-8") if text_path.exists() else None, speaker_id))
+                    utterances.append(
+                        CachedUtterance(
+                            phoneme_ids_path=paths[0],
+                            audio_norm_path=paths[1],
+                            audio_spec_path=paths[2],
+                            text=(
+                                text_path.read_text(encoding="utf-8")
+                                if text_path.exists()
+                                else None
+                            ),
+                            speaker_id=speaker_id,
+                            stress_ids_path=(
+                                feature_paths[0]
+                                if self.dataset_type == DatasetType.PHONEME_FEATURES
+                                else None
+                            ),
+                            word_position_ids_path=(
+                                feature_paths[1]
+                                if self.dataset_type == DatasetType.PHONEME_FEATURES
+                                else None
+                            ),
+                        )
+                    )
             return VitsDataset(utterances)
 
         if self.validation_csv_path is None:

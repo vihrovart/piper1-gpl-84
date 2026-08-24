@@ -176,6 +176,9 @@ class TextEncoder(nn.Module):
         n_layers: int,
         kernel_size: int,
         p_dropout: float,
+        use_text_features: bool = False,
+        num_stress_values: int = 2,
+        num_word_positions: int = 5,
     ):
         super().__init__()
         self.n_vocab = n_vocab
@@ -186,17 +189,60 @@ class TextEncoder(nn.Module):
         self.n_layers = n_layers
         self.kernel_size = kernel_size
         self.p_dropout = p_dropout
+        self.use_text_features = use_text_features
 
         self.emb = nn.Embedding(n_vocab, hidden_channels)
         nn.init.normal_(self.emb.weight, 0.0, hidden_channels**-0.5)
+
+        self.stress_emb: typing.Optional[nn.Embedding] = None
+        self.word_position_emb: typing.Optional[nn.Embedding] = None
+        if use_text_features:
+            self.stress_emb = nn.Embedding(
+                num_stress_values, hidden_channels, padding_idx=0
+            )
+            self.word_position_emb = nn.Embedding(
+                num_word_positions, hidden_channels, padding_idx=0
+            )
+            nn.init.normal_(self.stress_emb.weight, 0.0, hidden_channels**-0.5)
+            nn.init.normal_(
+                self.word_position_emb.weight, 0.0, hidden_channels**-0.5
+            )
+            with torch.no_grad():
+                self.stress_emb.weight[0].zero_()
+                self.word_position_emb.weight[0].zero_()
 
         self.encoder = attentions.Encoder(
             hidden_channels, filter_channels, n_heads, n_layers, kernel_size, p_dropout
         )
         self.proj = nn.Conv1d(hidden_channels, out_channels * 2, 1)
 
-    def forward(self, x, x_lengths):
-        x = self.emb(x) * math.sqrt(self.hidden_channels)  # [b, t, h]
+    def forward(
+        self,
+        x,
+        x_lengths,
+        stress_ids=None,
+        word_position_ids=None,
+    ):
+        x_emb = self.emb(x)
+        if self.use_text_features:
+            if stress_ids is None or word_position_ids is None:
+                raise ValueError(
+                    "stress_ids and word_position_ids are required when "
+                    "use_text_features=true"
+                )
+            if stress_ids.shape != x.shape or word_position_ids.shape != x.shape:
+                raise ValueError(
+                    "text feature streams must have the same [batch, time] shape "
+                    "as phoneme ids"
+                )
+            assert self.stress_emb is not None
+            assert self.word_position_emb is not None
+            x_emb = (
+                x_emb
+                + self.stress_emb(stress_ids)
+                + self.word_position_emb(word_position_ids)
+            )
+        x = x_emb * math.sqrt(self.hidden_channels)  # [b, t, h]
         x = torch.transpose(x, 1, -1)  # [b, h, t]
         x_mask = torch.unsqueeze(
             commons.sequence_mask(x_lengths, x.size(2)), 1
@@ -636,6 +682,7 @@ class SynthesizerTrn(nn.Module):
         n_speakers: int = 1,
         gin_channels: int = 0,
         use_sdp: bool = True,
+        use_text_features: bool = False,
     ):
 
         super().__init__()
@@ -659,6 +706,7 @@ class SynthesizerTrn(nn.Module):
         self.gin_channels = gin_channels
 
         self.use_sdp = use_sdp
+        self.use_text_features = use_text_features
 
         self.enc_p = TextEncoder(
             n_vocab,
@@ -669,6 +717,7 @@ class SynthesizerTrn(nn.Module):
             n_layers,
             kernel_size,
             p_dropout,
+            use_text_features=use_text_features,
         )
         self.dec = Generator(
             inter_channels,
@@ -708,11 +757,25 @@ class SynthesizerTrn(nn.Module):
         # Optional piperVoice extension, attached after construction when enabled.
         self.decoder_latent_augmentation: typing.Optional[nn.Module] = None
 
-    def forward(self, x, x_lengths, y, y_lengths, sid=None):
+    def forward(
+        self,
+        x,
+        x_lengths,
+        y,
+        y_lengths,
+        sid=None,
+        stress_ids=None,
+        word_position_ids=None,
+    ):
         # Import here so we can avoid building the module for inference only
         from . import monotonic_align
 
-        x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths)
+        x, m_p, logs_p, x_mask = self.enc_p(
+            x,
+            x_lengths,
+            stress_ids=stress_ids,
+            word_position_ids=word_position_ids,
+        )
         if self.n_speakers > 1:
             g = self.emb_g(sid).unsqueeze(-1)  # [b, h, 1]
         else:
@@ -788,8 +851,15 @@ class SynthesizerTrn(nn.Module):
         length_scale=1,
         noise_scale_w=0.8,
         max_len=None,
+        stress_ids=None,
+        word_position_ids=None,
     ):
-        x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths)
+        x, m_p, logs_p, x_mask = self.enc_p(
+            x,
+            x_lengths,
+            stress_ids=stress_ids,
+            word_position_ids=word_position_ids,
+        )
         if self.n_speakers > 1:
             assert sid is not None, "Missing speaker id"
             g = self.emb_g(sid).unsqueeze(-1)  # [b, h, 1]
