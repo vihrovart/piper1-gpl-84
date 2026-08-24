@@ -15,7 +15,6 @@ _LOGGER = logging.getLogger(__name__)
 _DIAGNOSTIC_SEEDS = (84, 85, 86)
 _DURATION_DIAGNOSTIC_SEED = 84
 _DURATION_DIAGNOSTIC_NOISE_SCALE_W = 0.8
-_DURATION_DIAGNOSTIC_SDP_RATIO = 0.0
 
 
 @contextmanager
@@ -100,6 +99,8 @@ def _duration_trace(
     stress_ids: torch.Tensor | None = None,
     word_position_ids: torch.Tensor | None = None,
     oracle_attn: torch.Tensor | None = None,
+    symbols: list[str] | tuple[str, ...] | None = None,
+    sdp_ratio: float | None = None,
 ) -> dict:
     """Build a reproducible MAS/SDP/DP/blend duration trace for one utterance."""
     speaker_embedding = (
@@ -122,6 +123,11 @@ def _duration_trace(
                 noise_scale_w=_DURATION_DIAGNOSTIC_NOISE_SCALE_W,
             )
 
+    if sdp_ratio is None:
+        sdp_ratio = float(getattr(model.hparams, "sdp_ratio", 0.0))
+    if not 0.0 <= float(sdp_ratio) <= 1.0:
+        raise ValueError("sdp_ratio must be in [0, 1]")
+
     sdp_frames = _duration_frames_from_logw(logw_sdp, x_mask)
     if logw_det is None:
         det_frames = None
@@ -129,8 +135,8 @@ def _duration_trace(
     else:
         det_frames = _duration_frames_from_logw(logw_det, x_mask)
         blend_logw = (
-            logw_sdp * _DURATION_DIAGNOSTIC_SDP_RATIO
-            + logw_det * (1.0 - _DURATION_DIAGNOSTIC_SDP_RATIO)
+            logw_sdp * float(sdp_ratio)
+            + logw_det * (1.0 - float(sdp_ratio))
         )
         blend_frames = _duration_frames_from_logw(blend_logw, x_mask)
 
@@ -161,27 +167,71 @@ def _duration_trace(
             "total_frames": int(frames.sum().item()),
         }
 
+    phone_values = [int(value) for value in phonemes.squeeze(0).detach().cpu().tolist()]
+    stress_values = (
+        [int(value) for value in stress_ids.squeeze(0).detach().cpu().tolist()]
+        if stress_ids is not None
+        else None
+    )
+    word_position_values = (
+        [int(value) for value in word_position_ids.squeeze(0).detach().cpu().tolist()]
+        if word_position_ids is not None
+        else None
+    )
+    if symbols is not None and len(symbols) != len(phone_values):
+        raise ValueError("symbols must have the same length as phoneme_ids")
+
+    packed_sdp = pack(sdp_frames)
+    packed_det = pack(det_frames)
+    packed_blend = pack(blend_frames)
+    packed_mas = pack(mas_frames)
+
+    stress_names = {0: "NONE", 1: "PRIMARY"}
+    word_position_names = {0: "NONE", 1: "SINGLE", 2: "BEGIN", 3: "MIDDLE", 4: "END"}
+    tokens = []
+    for index, phone_id in enumerate(phone_values):
+        token = {
+            "index": index,
+            "symbol": symbols[index] if symbols is not None else None,
+            "phoneme_id": phone_id,
+            "stress_id": stress_values[index] if stress_values is not None else None,
+            "stress": (
+                stress_names.get(stress_values[index], str(stress_values[index]))
+                if stress_values is not None
+                else None
+            ),
+            "word_position_id": (
+                word_position_values[index] if word_position_values is not None else None
+            ),
+            "word_position": (
+                word_position_names.get(
+                    word_position_values[index], str(word_position_values[index])
+                )
+                if word_position_values is not None
+                else None
+            ),
+            "mas_frames": (packed_mas["frames"][index] if packed_mas is not None else None),
+            "sdp_frames": packed_sdp["frames"][index],
+            "dp_frames": (packed_det["frames"][index] if packed_det is not None else None),
+            "blend_frames": packed_blend["frames"][index],
+        }
+        tokens.append(token)
+
     return {
-        "phoneme_ids": [int(value) for value in phonemes.squeeze(0).detach().cpu().tolist()],
-        "stress_ids": (
-            [int(value) for value in stress_ids.squeeze(0).detach().cpu().tolist()]
-            if stress_ids is not None
-            else None
-        ),
-        "word_position_ids": (
-            [int(value) for value in word_position_ids.squeeze(0).detach().cpu().tolist()]
-            if word_position_ids is not None
-            else None
-        ),
+        "phoneme_ids": phone_values,
+        "symbols": list(symbols) if symbols is not None else None,
+        "stress_ids": stress_values,
+        "word_position_ids": word_position_values,
+        "tokens": tokens,
         "frame_ms": 1000.0 * float(hop_length) / float(sample_rate),
-        "sdp": pack(sdp_frames),
-        "deterministic_dp": pack(det_frames),
-        "blend": pack(blend_frames),
-        "mas": pack(mas_frames),
+        "sdp": packed_sdp,
+        "deterministic_dp": packed_det,
+        "blend": packed_blend,
+        "mas": packed_mas,
         "settings": {
             "sdp_seed": _DURATION_DIAGNOSTIC_SEED,
             "sdp_noise_scale_w": _DURATION_DIAGNOSTIC_NOISE_SCALE_W,
-            "sdp_ratio": _DURATION_DIAGNOSTIC_SDP_RATIO,
+            "sdp_ratio": float(sdp_ratio),
             "length_scale": 1.0,
         },
     }
@@ -196,33 +246,77 @@ def _write_duration_json(path: Path, *, text: str | None, trace: dict) -> None:
     )
 
 
-def _probe_ids(model, text: str) -> list[int] | None:
-    """Phonemize a piperVoice probe using IPA-v2 when the project provides it."""
+def _reverse_symbols(model, phonemes: torch.Tensor) -> list[str] | None:
+    """Resolve one human-readable symbol for every direct phoneme ID when possible."""
+    config = getattr(getattr(model.trainer, "datamodule", None), "piper_config", None)
+    id_map = getattr(config, "phoneme_id_map", None) if config is not None else None
+    if not isinstance(id_map, dict):
+        return None
+    reverse: dict[int, str] = {}
+    ambiguous: set[int] = set()
+    for symbol, ids in id_map.items():
+        values = ids if isinstance(ids, list) else [ids]
+        if len(values) != 1:
+            continue
+        value = int(values[0])
+        if value in reverse and reverse[value] != symbol:
+            ambiguous.add(value)
+        else:
+            reverse[value] = str(symbol)
+    values = [int(value) for value in phonemes.squeeze(0).detach().cpu().tolist()]
+    if any(value in ambiguous or value not in reverse for value in values):
+        return None
+    return [reverse[value] for value in values]
+
+
+def _probe_inputs(model, text: str):
+    """Compile a text probe using the same logical V4 frontend as dataset preparation."""
     config = getattr(getattr(model.trainer, "datamodule", None), "piper_config", None)
     if config is None:
         return None
     try:
+        if getattr(model.model_g, "use_text_features", False):
+            from src.phonemizer.ipa_v4 import IPAPhonemizerV4
+            from src.phonemizer.sequence_compiler import compile_logical_units
+
+            logical = IPAPhonemizerV4(require_stress=False).logicalize(text)
+            compiled = compile_logical_units(logical, id_map=config.phoneme_id_map)
+            return {
+                "phoneme_ids": list(compiled.phone_ids),
+                "stress_ids": list(compiled.stress_ids),
+                "word_position_ids": list(compiled.word_position_ids),
+                "symbols": list(compiled.symbols),
+            }
+
+        # Legacy non-feature mode is kept only for the existing project tools.
         phoneme_type = getattr(config.phoneme_type, "value", config.phoneme_type)
         if phoneme_type == "pinyin":
             from piper.phonemize_chinese import ChinesePhonemizer, phonemes_to_ids
 
             phonemes = ChinesePhonemizer(model_dir=Path.cwd() / "local" / "g2pW").phonemize(text)
-            return [phoneme_id for sentence in phonemes for phoneme_id in phonemes_to_ids(sentence)]
-        if phoneme_type == "hebrew":
+            ids = [phoneme_id for sentence in phonemes for phoneme_id in phonemes_to_ids(sentence)]
+        elif phoneme_type == "hebrew":
             from piper.phoneme_ids import phonemes_to_ids
             from piper.phonemize_hebrew import HebrewPhonemizer
 
             phonemes = HebrewPhonemizer().phonemize(text)
-            return [
+            ids = [
                 phoneme_id
                 for sentence in phonemes
                 for phoneme_id in phonemes_to_ids(sentence, id_map=config.phoneme_id_map)
             ]
-        from src.phonemizer.ipa_v2 import IPAPhonemizerV2
-        from piper.phoneme_ids import phonemes_to_ids
+        else:
+            from src.phonemizer.ipa_v2 import IPAPhonemizerV2
+            from piper.phoneme_ids import phonemes_to_ids
 
-        phonemes = IPAPhonemizerV2(require_stress=False).phonemize(text)
-        return phonemes_to_ids(phonemes, id_map=config.phoneme_id_map)
+            phonemes = IPAPhonemizerV2(require_stress=False).phonemize(text)
+            ids = phonemes_to_ids(phonemes, id_map=config.phoneme_id_map)
+        return {
+            "phoneme_ids": ids,
+            "stress_ids": None,
+            "word_position_ids": None,
+            "symbols": None,
+        }
     except Exception as exc:
         _LOGGER.warning("[probe] Phonemization failed for %r: %s", text, exc)
         return None
@@ -234,8 +328,25 @@ def _write_test_audio(model, epoch_dir: Path) -> None:
         text = utterance.phoneme_ids.unsqueeze(0).to(model.device)
         lengths = torch.LongTensor([len(utterance.phoneme_ids)]).to(model.device)
         speaker_id = utterance.speaker_id.to(model.device) if utterance.speaker_id is not None else None
+        stress_ids = (
+            utterance.stress_ids.unsqueeze(0).to(model.device)
+            if utterance.stress_ids is not None
+            else None
+        )
+        word_position_ids = (
+            utterance.word_position_ids.unsqueeze(0).to(model.device)
+            if utterance.word_position_ids is not None
+            else None
+        )
         with torch.inference_mode():
-            audio = model(text, lengths, [0.667, 1.0, 0.8], sid=speaker_id)
+            audio = model(
+                text,
+                lengths,
+                [0.667, 1.0, 0.8],
+                sid=speaker_id,
+                stress_ids=stress_ids,
+                word_position_ids=word_position_ids,
+            )
         save_wav(normalize_audio(audio), epoch_dir / f"{index}_{_safe_name(utterance.text or str(index))}.wav", model.hparams.sample_rate)
 
 
@@ -256,32 +367,43 @@ def _write_probes(model, epoch: int, epoch_dir: Path) -> None:
         return
     if not isinstance(probes, dict):
         return
-    if getattr(model.model_g, "use_text_features", False):
-        _LOGGER.warning(
-            "[probe] Skipping text-only probes until the logical feature compiler "
-            "is connected to inference"
-        )
-        return
     probe_dir = epoch_dir / "probe"
     probe_dir.mkdir(exist_ok=True)
     for name, text in probes.items():
         if not isinstance(name, str) or not isinstance(text, str) or not text.strip():
             continue
-        ids = _probe_ids(model, text.strip())
-        if not ids:
+        compiled = _probe_inputs(model, text.strip())
+        if not compiled or not compiled["phoneme_ids"]:
             continue
+        ids = torch.LongTensor(compiled["phoneme_ids"]).unsqueeze(0).to(model.device)
+        lengths = torch.LongTensor([ids.size(1)]).to(model.device)
+        stress_ids = (
+            torch.LongTensor(compiled["stress_ids"]).unsqueeze(0).to(model.device)
+            if compiled["stress_ids"] is not None
+            else None
+        )
+        word_position_ids = (
+            torch.LongTensor(compiled["word_position_ids"]).unsqueeze(0).to(model.device)
+            if compiled["word_position_ids"] is not None
+            else None
+        )
         with torch.inference_mode():
             audio = model(
-                torch.LongTensor(ids).unsqueeze(0).to(model.device),
-                torch.LongTensor([len(ids)]).to(model.device),
+                ids,
+                lengths,
                 [0.667, 1.0, 0.8],
+                stress_ids=stress_ids,
+                word_position_ids=word_position_ids,
             )
         safe_name = _safe_name(name)
         save_wav(normalize_audio(audio), probe_dir / f"{safe_name}.wav", model.hparams.sample_rate)
         trace = _duration_trace(
             model,
-            torch.LongTensor(ids).unsqueeze(0).to(model.device),
-            torch.LongTensor([len(ids)]).to(model.device),
+            ids,
+            lengths,
+            stress_ids=stress_ids,
+            word_position_ids=word_position_ids,
+            symbols=compiled["symbols"],
         )
         _write_duration_json(
             probe_dir / f"{safe_name}.duration.json",
@@ -435,6 +557,7 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
             stress_ids=stress_ids,
             word_position_ids=word_position_ids,
             oracle_attn=oracle_attn,
+            symbols=_reverse_symbols(model, phonemes),
         )
         duration_filename = f"{prefix}_alignment.json"
         _write_duration_json(

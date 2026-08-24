@@ -41,7 +41,7 @@ def test_duration_trace_contains_mas_sdp_dp_blend_and_boundaries(monkeypatch):
     wrapper = SimpleNamespace(
         model_g=model_g,
         device=torch.device("cpu"),
-        hparams=SimpleNamespace(hop_length=256, sample_rate=22050),
+        hparams=SimpleNamespace(hop_length=256, sample_rate=22050, sdp_ratio=0.0),
     )
     phonemes = torch.tensor([[1, 2, 3]], dtype=torch.long)
     lengths = torch.tensor([3], dtype=torch.long)
@@ -64,6 +64,7 @@ def test_duration_trace_contains_mas_sdp_dp_blend_and_boundaries(monkeypatch):
         phonemes,
         lengths,
         oracle_attn=oracle_attn,
+        symbols=["m", " ", "a"],
     )
 
     assert trace["mas"]["frames"] == [2, 2, 2]
@@ -75,6 +76,10 @@ def test_duration_trace_contains_mas_sdp_dp_blend_and_boundaries(monkeypatch):
     assert trace["settings"]["sdp_seed"] == 84
     assert trace["settings"]["sdp_noise_scale_w"] == 0.8
     assert trace["settings"]["sdp_ratio"] == 0.0
+    assert trace["symbols"] == ["m", " ", "a"]
+    assert trace["tokens"][1]["symbol"] == " "
+    assert trace["tokens"][1]["mas_frames"] == 2
+    assert trace["tokens"][1]["dp_frames"] == 1
     assert len(trace["mas"]["milliseconds"]) == 3
 
 
@@ -83,7 +88,7 @@ def test_duration_json_keeps_unicode_and_has_no_fake_mas(tmp_path, monkeypatch):
     wrapper = SimpleNamespace(
         model_g=model_g,
         device=torch.device("cpu"),
-        hparams=SimpleNamespace(hop_length=256, sample_rate=22050),
+        hparams=SimpleNamespace(hop_length=256, sample_rate=22050, sdp_ratio=0.0),
     )
     phonemes = torch.tensor([[1, 2]], dtype=torch.long)
     lengths = torch.tensor([2], dtype=torch.long)
@@ -101,3 +106,27 @@ def test_duration_json_keeps_unicode_and_has_no_fake_mas(tmp_path, monkeypatch):
     assert payload["text"] == "мир?"
     assert payload["mas"] is None
     assert payload["deterministic_dp"]["frames"] == [1, 1]
+
+
+def test_duration_trace_uses_model_sdp_ratio_for_blend(monkeypatch):
+    model_g = _model()
+    wrapper = SimpleNamespace(
+        model_g=model_g,
+        device=torch.device("cpu"),
+        hparams=SimpleNamespace(
+            hop_length=256, sample_rate=22050, sdp_ratio=0.5
+        ),
+    )
+    phonemes = torch.tensor([[1, 2]], dtype=torch.long)
+    lengths = torch.tensor([2], dtype=torch.long)
+
+    def fake_predictions(encoded, mask, g=None, *, noise_scale_w=0.8):
+        return torch.full((1, 1, 2), 2.0), torch.zeros((1, 1, 2))
+
+    monkeypatch.setattr(model_g, "duration_log_predictions", fake_predictions)
+    trace = _duration_trace(wrapper, phonemes, lengths)
+
+    assert trace["sdp"]["frames"] == [8, 8]
+    assert trace["deterministic_dp"]["frames"] == [1, 1]
+    assert trace["blend"]["frames"] == [3, 3]
+    assert trace["settings"]["sdp_ratio"] == 0.5
