@@ -4,24 +4,30 @@ import json
 import logging
 import sys
 import time
-import unicodedata
 import wave
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from ..config import PhonemeType, PiperConfig
-from ..phoneme_ids import phonemes_to_ids
-from ..phonemize_espeak import EspeakPhonemizer
+from ..config import PiperConfig
 from .vits.lightning import VitsModel
 from .vits.utils import audio_float_to_int16
 
 _LOGGER = logging.getLogger("piper_train.infer")
 
 
+def _compile_v4_text(text: str, phoneme_id_map):
+    """Compile text with the project's single ru_ipa_stress_v4 frontend."""
+    from src.phonemizer.ipa_v4 import IPAPhonemizerV4
+    from src.phonemizer.sequence_compiler import compile_logical_units
+
+    logical = IPAPhonemizerV4(require_stress=False).logicalize(text)
+    return compile_logical_units(logical, id_map=phoneme_id_map)
+
+
 def main() -> None:
-    """Main entry point"""
+    """Run clean V4 Torch inference from JSON lines on stdin."""
     logging.basicConfig(level=logging.DEBUG)
     parser = argparse.ArgumentParser(prog="piper_train.infer")
     parser.add_argument(
@@ -31,12 +37,18 @@ def main() -> None:
         "--config", required=True, help="Path to JSON voice config file"
     )
     parser.add_argument("--output-dir", required=True, help="Path to write WAV files")
-    #
     parser.add_argument("--noise-scale", type=float, default=0.667)
     parser.add_argument("--length-scale", type=float, default=1.0)
     parser.add_argument("--noise-w", type=float, default=0.8)
-    #
+    parser.add_argument(
+        "--sdp-ratio",
+        type=float,
+        default=0.0,
+        help="Duration blend in log space: 0=deterministic DP, 1=SDP",
+    )
     args = parser.parse_args()
+    if not 0.0 <= args.sdp_ratio <= 1.0:
+        parser.error("--sdp-ratio must be in [0, 1]")
 
     args.output_dir = Path(args.output_dir)
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -45,16 +57,13 @@ def main() -> None:
         config = PiperConfig.from_dict(json.load(config_file))
 
     sample_rate = config.sample_rate
-
-    # Phonemizer is created lazily depending on phoneme type
-    espeak_phonemizer = None
-    chinese_phonemizer = None
-
     model = VitsModel.load_from_checkpoint(args.checkpoint, map_location="cpu")
+    if not getattr(model.model_g, "use_text_features", False):
+        raise ValueError("V4 Torch inference requires use_text_features=true")
+    if getattr(model.model_g, "dp_det", None) is None:
+        raise ValueError("V4 Torch inference requires dual_duration_predictor=true")
 
-    # Inference only
     model.eval()
-
     with torch.no_grad():
         model.model_g.dec.remove_weight_norm()
 
@@ -67,73 +76,44 @@ def main() -> None:
         utt_id = str(i)
         text = utt["text"]
         speaker_id = utt.get("speaker_id")
-
         if (speaker_id is None) and (config.num_speakers > 1):
             speaker_id = 0
 
-        # Text -> phonemes (grouped by sentence)
-        if config.phoneme_type == PhonemeType.TEXT:
-            # Phonemes = codepoints
-            sentence_phonemes = [list(unicodedata.normalize("NFD", text))]
-        elif config.phoneme_type == PhonemeType.PINYIN:
-            from ..phonemize_chinese import ChinesePhonemizer
-
-            if chinese_phonemizer is None:
-                chinese_phonemizer = ChinesePhonemizer(Path.cwd() / "g2pW")
-
-            sentence_phonemes = chinese_phonemizer.phonemize(text)
-        else:
-            if espeak_phonemizer is None:
-                espeak_phonemizer = EspeakPhonemizer()
-
-            sentence_phonemes = espeak_phonemizer.phonemize(
-                config.espeak_voice, text, vowel_clusters=config.vowel_clusters
-            )
-
-        # Phonemes -> ids
-        if config.phoneme_type == PhonemeType.PINYIN:
-            from ..phonemize_chinese import phonemes_to_ids as chinese_phonemes_to_ids
-
-            phoneme_ids_per_sentence = [
-                chinese_phonemes_to_ids(phonemes, config.phoneme_id_map)
-                for phonemes in sentence_phonemes
-                if phonemes
-            ]
-        else:
-            phoneme_ids_per_sentence = [
-                phonemes_to_ids(phonemes, config.phoneme_id_map)
-                for phonemes in sentence_phonemes
-                if phonemes
-            ]
-
-        if not phoneme_ids_per_sentence:
+        compiled = _compile_v4_text(text, config.phoneme_id_map)
+        if not compiled.phone_ids:
             _LOGGER.warning("No phonemes for utterance %s: %s", utt_id, text)
             continue
 
+        phoneme_ids = list(compiled.phone_ids)
+        text_tensor = torch.LongTensor(phoneme_ids).unsqueeze(0)
+        text_lengths = torch.LongTensor([len(phoneme_ids)])
+        stress_ids = torch.LongTensor(compiled.stress_ids).unsqueeze(0)
+        word_position_ids = torch.LongTensor(compiled.word_position_ids).unsqueeze(0)
         scales = [args.noise_scale, args.length_scale, args.noise_w]
         sid = torch.LongTensor([speaker_id]) if speaker_id is not None else None
 
-        # Synthesize each sentence and concatenate into a single audio clip
-        audios = []
         start_time = time.perf_counter()
-        for phoneme_ids in phoneme_ids_per_sentence:
-            text_tensor = torch.LongTensor(phoneme_ids).unsqueeze(0)
-            text_lengths = torch.LongTensor([len(phoneme_ids)])
-
-            sentence_audio = (
-                model(text_tensor, text_lengths, scales, sid=sid).detach().numpy()
+        sentence_audio = (
+            model(
+                text_tensor,
+                text_lengths,
+                scales,
+                sid=sid,
+                stress_ids=stress_ids,
+                word_position_ids=word_position_ids,
+                sdp_ratio=args.sdp_ratio,
             )
-            audios.append(audio_float_to_int16(sentence_audio))
+            .detach()
+            .numpy()
+        )
         end_time = time.perf_counter()
-
-        audio = np.concatenate(audios, axis=-1)
+        audio = audio_float_to_int16(sentence_audio)
 
         audio_duration_sec = audio.shape[-1] / sample_rate
         infer_sec = end_time - start_time
         real_time_factor = (
             infer_sec / audio_duration_sec if audio_duration_sec > 0 else 0.0
         )
-
         _LOGGER.debug(
             "Real-time factor for %s: %0.2f (infer=%0.2f sec, audio=%0.2f sec)",
             i + 1,

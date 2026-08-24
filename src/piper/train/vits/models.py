@@ -917,7 +917,10 @@ class SynthesizerTrn(nn.Module):
         else:
             g = None
 
-        if not 0.0 <= float(sdp_ratio) <= 1.0:
+        # Python callers get eager validation. Tensor ratios are accepted so that
+        # sdp_ratio can remain a real ONNX runtime input instead of being traced as
+        # a constant. The CLI/export wrappers validate their scalar values.
+        if not torch.is_tensor(sdp_ratio) and not 0.0 <= float(sdp_ratio) <= 1.0:
             raise ValueError("sdp_ratio must be in [0, 1]")
 
         logw_sdp, logw_det = self.duration_log_predictions(

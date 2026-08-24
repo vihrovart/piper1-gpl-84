@@ -194,17 +194,19 @@ class VitsModel(L.LightningModule):
         sid=None,
         stress_ids=None,
         word_position_ids=None,
+        sdp_ratio=None,
     ):
         noise_scale = scales[0]
         length_scale = scales[1]
         noise_scale_w = scales[2]
+        runtime_sdp_ratio = self.hparams.sdp_ratio if sdp_ratio is None else sdp_ratio
         audio, *_ = self.model_g.infer(
             text,
             text_lengths,
             noise_scale=noise_scale,
             length_scale=length_scale,
             noise_scale_w=noise_scale_w,
-            sdp_ratio=self.hparams.sdp_ratio,
+            sdp_ratio=runtime_sdp_ratio,
             sid=sid,
             stress_ids=stress_ids,
             word_position_ids=word_position_ids,
