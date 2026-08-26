@@ -108,3 +108,30 @@ def test_dual_duration_requires_sdp():
             use_sdp=False,
             dual_duration_predictor=True,
         )
+
+
+def test_forward_uses_external_hard_alignment_without_calling_mas(monkeypatch):
+    model = _model(dual=True).eval()
+    x = torch.tensor([[1, 2, 3]], dtype=torch.long)
+    x_lengths = torch.tensor([3], dtype=torch.long)
+    y = torch.randn(1, 5, 6)
+    y_lengths = torch.tensor([6], dtype=torch.long)
+    durations = [1, 3, 2]
+    hard = torch.zeros(1, 1, 6, 3)
+    offset = 0
+    for index, duration in enumerate(durations):
+        hard[0, 0, offset : offset + duration, index] = 1
+        offset += duration
+
+    import piper.train.vits.monotonic_align as monotonic_align
+
+    def forbidden_mas(*_args, **_kwargs):
+        raise AssertionError("MAS must not run when a hard alignment teacher is supplied")
+
+    monkeypatch.setattr(monotonic_align, "maximum_path", forbidden_mas)
+    with torch.no_grad():
+        _audio, _loss, attn, *_rest = model(
+            x, x_lengths, y, y_lengths, hard_alignment=hard
+        )
+    assert torch.equal(attn, hard)
+    assert attn.sum(2)[0, 0].long().tolist() == durations

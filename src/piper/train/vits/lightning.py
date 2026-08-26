@@ -243,6 +243,7 @@ class VitsModel(L.LightningModule):
             speaker_ids,
             stress_ids=stress_ids,
             word_position_ids=word_position_ids,
+            hard_alignment=batch.hard_alignment,
         )
 
         duration_components = self.model_g.duration_loss_components()

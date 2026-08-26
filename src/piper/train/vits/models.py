@@ -222,6 +222,7 @@ class TextEncoder(nn.Module):
         x_lengths,
         stress_ids=None,
         word_position_ids=None,
+        hard_alignment=None,
     ):
         x_emb = self.emb(x)
         if self.use_text_features:
@@ -800,28 +801,52 @@ class SynthesizerTrn(nn.Module):
         z_p = self.flow(z_kl, y_mask, g=g)
 
         with torch.no_grad():
-            # negative cross-entropy
-            s_p_sq_r = torch.exp(-2 * logs_p)  # [b, d, t]
-            neg_cent1 = torch.sum(
-                -0.5 * math.log(2 * math.pi) - logs_p, [1], keepdim=True
-            )  # [b, 1, t_s]
-            neg_cent2 = torch.matmul(
-                -0.5 * (z_p**2).transpose(1, 2), s_p_sq_r
-            )  # [b, t_t, d] x [b, d, t_s] = [b, t_t, t_s]
-            neg_cent3 = torch.matmul(
-                z_p.transpose(1, 2), (m_p * s_p_sq_r)
-            )  # [b, t_t, d] x [b, d, t_s] = [b, t_t, t_s]
-            neg_cent4 = torch.sum(
-                -0.5 * (m_p**2) * s_p_sq_r, [1], keepdim=True
-            )  # [b, 1, t_s]
-            neg_cent = neg_cent1 + neg_cent2 + neg_cent3 + neg_cent4
-
             attn_mask = torch.unsqueeze(x_mask, 2) * torch.unsqueeze(y_mask, -1)
-            attn = (
-                monotonic_align.maximum_path(neg_cent, attn_mask.squeeze(1))
-                .unsqueeze(1)
-                .detach()
-            )
+            if hard_alignment is None:
+                # Standard VITS teacher: find the hard monotonic path from the
+                # current posterior/prior likelihood matrix.
+                s_p_sq_r = torch.exp(-2 * logs_p)  # [b, d, t]
+                neg_cent1 = torch.sum(
+                    -0.5 * math.log(2 * math.pi) - logs_p, [1], keepdim=True
+                )  # [b, 1, t_s]
+                neg_cent2 = torch.matmul(
+                    -0.5 * (z_p**2).transpose(1, 2), s_p_sq_r
+                )  # [b, t_t, d] x [b, d, t_s] = [b, t_t, t_s]
+                neg_cent3 = torch.matmul(
+                    z_p.transpose(1, 2), (m_p * s_p_sq_r)
+                )  # [b, t_t, d] x [b, d, t_s] = [b, t_t, t_s]
+                neg_cent4 = torch.sum(
+                    -0.5 * (m_p**2) * s_p_sq_r, [1], keepdim=True
+                )  # [b, 1, t_s]
+                neg_cent = neg_cent1 + neg_cent2 + neg_cent3 + neg_cent4
+                attn = (
+                    monotonic_align.maximum_path(neg_cent, attn_mask.squeeze(1))
+                    .unsqueeze(1)
+                    .detach()
+                )
+            else:
+                # External teachers intentionally enter at exactly the same
+                # contract boundary as MAS. Everything below this point (SDP,
+                # deterministic DP, prior expansion and KL) consumes ``attn``
+                # without knowing who produced it.
+                if hard_alignment.shape != attn_mask.shape:
+                    raise ValueError(
+                        "hard_alignment shape must match [batch, 1, spec_frames, text_positions]: "
+                        f"expected {tuple(attn_mask.shape)}, got {tuple(hard_alignment.shape)}"
+                    )
+                attn = hard_alignment.to(
+                    device=attn_mask.device, dtype=attn_mask.dtype
+                ).detach()
+                if torch.any(attn < 0) or torch.any(attn > 1):
+                    raise ValueError("hard_alignment must contain only 0/1 values")
+                if torch.any(attn * (1 - attn_mask) != 0):
+                    raise ValueError("hard_alignment contains ownership outside the valid attention mask")
+                valid_frame_owners = attn.sum(-1)
+                expected_frame_owners = y_mask
+                if not torch.equal(valid_frame_owners, expected_frame_owners):
+                    raise ValueError(
+                        "hard_alignment must assign exactly one text owner to every valid spectrogram frame"
+                    )
 
         w = attn.sum(2)
         self._last_duration_losses = {}
