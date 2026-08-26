@@ -67,6 +67,8 @@ def test_duration_trace_contains_mas_sdp_dp_blend_and_boundaries(monkeypatch):
         symbols=["m", " ", "a"],
     )
 
+    assert trace["teacher_source"] == "mas"
+    assert trace["teacher"]["frames"] == [2, 2, 2]
     assert trace["mas"]["frames"] == [2, 2, 2]
     assert trace["mas"]["cumulative_frames"] == [0, 2, 4, 6]
     assert trace["sdp"]["frames"] == [1, 2, 3]
@@ -130,3 +132,42 @@ def test_duration_trace_uses_model_sdp_ratio_for_blend(monkeypatch):
     assert trace["deterministic_dp"]["frames"] == [1, 1]
     assert trace["blend"]["frames"] == [3, 3]
     assert trace["settings"]["sdp_ratio"] == 0.5
+
+
+def test_duration_trace_separates_external_teacher_from_shadow_mas(monkeypatch):
+    model_g = _model()
+    wrapper = SimpleNamespace(
+        model_g=model_g,
+        device=torch.device("cpu"),
+        hparams=SimpleNamespace(hop_length=256, sample_rate=22050, sdp_ratio=0.0),
+    )
+    phonemes = torch.tensor([[1, 2, 3]], dtype=torch.long)
+    lengths = torch.tensor([3], dtype=torch.long)
+
+    def fake_predictions(encoded, mask, g=None, *, noise_scale_w=0.8):
+        return torch.zeros((1, 1, 3)), torch.zeros((1, 1, 3))
+
+    monkeypatch.setattr(model_g, "duration_log_predictions", fake_predictions)
+    teacher = torch.zeros((1, 1, 6, 3))
+    teacher[0, 0, 0:1, 0] = 1
+    teacher[0, 0, 1:4, 1] = 1
+    teacher[0, 0, 4:6, 2] = 1
+    mas = torch.zeros((1, 1, 6, 3))
+    mas[0, 0, 0:2, 0] = 1
+    mas[0, 0, 2:3, 1] = 1
+    mas[0, 0, 3:6, 2] = 1
+
+    trace = _duration_trace(
+        wrapper,
+        phonemes,
+        lengths,
+        oracle_attn=teacher,
+        teacher_source="mfa",
+        mas_shadow_attn=mas,
+    )
+
+    assert trace["teacher_source"] == "mfa"
+    assert trace["teacher"]["frames"] == [1, 3, 2]
+    assert trace["mas"]["frames"] == [2, 1, 3]
+    assert trace["tokens"][1]["teacher_frames"] == 3
+    assert trace["tokens"][1]["mas_frames"] == 1

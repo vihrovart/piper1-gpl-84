@@ -99,10 +99,12 @@ def _duration_trace(
     stress_ids: torch.Tensor | None = None,
     word_position_ids: torch.Tensor | None = None,
     oracle_attn: torch.Tensor | None = None,
+    teacher_source: str = "mas",
+    mas_shadow_attn: torch.Tensor | None = None,
     symbols: list[str] | tuple[str, ...] | None = None,
     sdp_ratio: float | None = None,
 ) -> dict:
-    """Build a reproducible MAS/SDP/DP/blend duration trace for one utterance."""
+    """Build teacher/MAS-shadow/SDP/DP duration traces for one utterance."""
     speaker_embedding = (
         model.model_g.emb_g(speaker_id).unsqueeze(-1)
         if model.model_g.n_speakers > 1
@@ -140,9 +142,9 @@ def _duration_trace(
         )
         blend_frames = _duration_frames_from_logw(blend_logw, x_mask)
 
-    mas_frames = None
+    teacher_frames = None
     if oracle_attn is not None:
-        mas_frames = (
+        teacher_frames = (
             oracle_attn.sum(dim=2)
             .squeeze(0)
             .squeeze(0)
@@ -151,6 +153,20 @@ def _duration_trace(
             .round()
             .to(torch.int64)
         )
+
+    mas_frames = None
+    if mas_shadow_attn is not None:
+        mas_frames = (
+            mas_shadow_attn.sum(dim=2)
+            .squeeze(0)
+            .squeeze(0)
+            .detach()
+            .cpu()
+            .round()
+            .to(torch.int64)
+        )
+    elif teacher_frames is not None and teacher_source == "mas":
+        mas_frames = teacher_frames.clone()
 
     hop_length = int(model.hparams.hop_length)
     sample_rate = int(model.hparams.sample_rate)
@@ -184,6 +200,7 @@ def _duration_trace(
     packed_sdp = pack(sdp_frames)
     packed_det = pack(det_frames)
     packed_blend = pack(blend_frames)
+    packed_teacher = pack(teacher_frames)
     packed_mas = pack(mas_frames)
 
     stress_names = {0: "NONE", 1: "PRIMARY"}
@@ -210,6 +227,7 @@ def _duration_trace(
                 if word_position_values is not None
                 else None
             ),
+            "teacher_frames": (packed_teacher["frames"][index] if packed_teacher is not None else None),
             "mas_frames": (packed_mas["frames"][index] if packed_mas is not None else None),
             "sdp_frames": packed_sdp["frames"][index],
             "dp_frames": (packed_det["frames"][index] if packed_det is not None else None),
@@ -227,6 +245,8 @@ def _duration_trace(
         "sdp": packed_sdp,
         "deterministic_dp": packed_det,
         "blend": packed_blend,
+        "teacher_source": teacher_source if packed_teacher is not None else None,
+        "teacher": packed_teacher,
         "mas": packed_mas,
         "settings": {
             "sdp_seed": _DURATION_DIAGNOSTIC_SEED,
@@ -413,6 +433,12 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
             if utterance.word_position_ids is not None
             else None
         )
+        cached_teacher_attn = (
+            utterance.hard_alignment.unsqueeze(0).unsqueeze(0).to(model.device)
+            if utterance.hard_alignment is not None
+            else None
+        )
+        teacher_source = "mfa" if cached_teacher_attn is not None else "mas"
         speaker_embedding = model.model_g.emb_g(speaker_id).unsqueeze(-1) if model.model_g.n_speakers > 1 else None
         with torch.inference_mode():
             # B: posterior sample with a fixed seed. C and D reuse that exact z.
@@ -428,7 +454,8 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
             z_round_trip = model.model_g.flow(z_p, mask, g=speaker_embedding, reverse=True)
             flow_round_trip_audio = model.model_g.dec(z_round_trip * mask, g=speaker_embedding)
 
-            # E: use the monotonic alignment learned from real audio as oracle durations.
+            # E: use the actual training teacher. In external-MFA mode this is
+            # the cached hard alignment; otherwise it is standard VITS MAS.
             with _fixed_rng(model, _DIAGNOSTIC_SEEDS[0]):
                 _unused, _loss, oracle_attn, _slice, _x_mask, oracle_mask, _latent = model.model_g(
                     phonemes,
@@ -438,7 +465,25 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
                     speaker_id,
                     stress_ids=stress_ids,
                     word_position_ids=word_position_ids,
+                    hard_alignment=cached_teacher_attn,
                 )
+
+            # Keep MAS as a shadow diagnostic when MFA is the teacher. Resetting
+            # the same seed makes the posterior sample identical, so differences
+            # here are alignment-source differences rather than RNG differences.
+            mas_shadow_attn = None
+            if cached_teacher_attn is not None:
+                with _fixed_rng(model, _DIAGNOSTIC_SEEDS[0]):
+                    _u, _l, mas_shadow_attn, _s, _xm, _ym, _lat = model.model_g(
+                        phonemes,
+                        phoneme_lengths,
+                        spectrogram,
+                        spectrogram_lengths,
+                        speaker_id,
+                        stress_ids=stress_ids,
+                        word_position_ids=word_position_ids,
+                        hard_alignment=None,
+                    )
             _x, prior_mean, prior_logs, _prior_mask = model.model_g.enc_p(
                 phonemes,
                 phoneme_lengths,
@@ -532,6 +577,8 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
             stress_ids=stress_ids,
             word_position_ids=word_position_ids,
             oracle_attn=oracle_attn,
+            teacher_source=teacher_source,
+            mas_shadow_attn=mas_shadow_attn,
             symbols=_reverse_symbols(model, phonemes),
         )
         duration_filename = f"{prefix}_alignment.json"
@@ -555,8 +602,15 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
                     "masked_max_abs": float(masked_difference.abs().max().item()),
                 },
                 "duration_trace": duration_filename,
+                "teacher_source": teacher_source,
                 "durations_frames": {
+                    "teacher": oracle_durations.tolist(),
                     "oracle": oracle_durations.tolist(),
+                    "mas_shadow": (
+                        mas_shadow_attn.sum(dim=2).squeeze(0).squeeze(0).detach().cpu().round().to(torch.int64).tolist()
+                        if mas_shadow_attn is not None
+                        else (oracle_durations.tolist() if teacher_source == "mas" else None)
+                    ),
                     "predicted": predicted_durations.tolist(),
                     "mean_abs_error": float(duration_error.float().mean().item()),
                     "max_abs_error": int(duration_error.max().item()),
