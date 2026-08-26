@@ -136,28 +136,78 @@ class PiperVoiceVitsDataModule(VitsDataModule):
             for task in tasks:
                 process_utterance(task)
 
-        if self.external_mfa:
-            if self.mfa_model_path is None:
-                raise RuntimeError(
-                    "external_mfa=true requires PIPER_MFA_MODEL_PATH or --data.mfa_model_path"
-                )
-            build_external_mfa_cache(
-                manifests=manifests,
-                cache_dir=self.cache_dir,
-                dataset_type=self.dataset_type,
-                piper_config=self.piper_config,
-                sample_rate=self.sample_rate,
-                hop_length=self.hop_length,
-                executable=self.mfa_executable,
-                model_path=self.mfa_model_path,
-                num_jobs=self.mfa_num_jobs,
+    def validate_external_mfa_cache(self) -> None:
+        """Validate that the external MFA cache is complete.
+
+        Called during setup() when external_mfa=true. If the cache is
+        incomplete or stale, training fails with a clear message directing
+        the operator to run the explicit cache-prebuild command.
+
+        Per-sample MFA failures are marked with *.mfa_invalid.json and
+        those samples are dropped. But missing/unprepared cache is an error.
+        """
+        if not self.external_mfa:
+            return
+
+        manifests = [self.csv_path]
+        if self.validation_csv_path is not None:
+            manifests.append(self.validation_csv_path)
+        if self.test_csv_path is not None:
+            manifests.append(self.test_csv_path)
+
+        missing_cache = 0
+        invalid_samples = 0
+        valid_samples = 0
+
+        for manifest in manifests:
+            with open(manifest, "r", encoding="utf-8") as csv_file:
+                for row in csv.reader(csv_file, delimiter="|"):
+                    speaker_id = self.piper_config.speaker_id_map.get(row[1]) if self.is_multispeaker else None
+                    _text, cache_payload = _manifest_text_and_cache_payload(
+                        row, self.dataset_type
+                    )
+                    cache_id = stable_cache_id(row[0], cache_payload, speaker_id)
+
+                    attn_path = self.cache_dir / f"{cache_id}.mfa_attn.pt"
+                    durations_path = self.cache_dir / f"{cache_id}.mfa_durations.pt"
+                    invalid_path = self.cache_dir / f"{cache_id}.mfa_invalid.json"
+
+                    if invalid_path.exists():
+                        invalid_samples += 1
+                        continue
+
+                    if attn_path.exists() and durations_path.exists():
+                        valid_samples += 1
+                        continue
+
+                    # Neither valid cache nor valid invalid marker —
+                    # this means preprocessing is incomplete/stale.
+                    missing_cache += 1
+
+        if missing_cache > 0:
+            raise RuntimeError(
+                f"External MFA cache is incomplete/stale: {missing_cache} sample(s) "
+                f"lack valid cache and invalid markers.\n"
+                f"Run tools/mfa/build-cache.sh before training.\n"
+                f"Valid: {valid_samples}, Invalid (dropped): {invalid_samples}, "
+                f"Missing: {missing_cache}"
             )
+
+        _LOGGER.info(
+            "[external_mfa] Cache validation passed: %d valid, %d invalid (dropped)",
+            valid_samples,
+            invalid_samples,
+        )
 
     def setup(self, stage: str | None = None) -> None:
         """Load deterministic split datasets from the shared prepared cache."""
         if self.piper_config is None:
             self.piper_config = PiperConfig.from_dict(json.loads(self.config_path.read_text(encoding="utf-8")))
         assert self.piper_config is not None
+
+        # Validate external MFA cache before loading datasets.
+        # This ensures preprocessing is complete and fails fast with a clear message.
+        self.validate_external_mfa_cache()
 
         def load_manifest(manifest: Path) -> VitsDataset:
             utterances = []

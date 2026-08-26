@@ -512,6 +512,62 @@ def _quantize_interfaces(interfaces: Sequence[float], *, spec_length: int, sampl
     return durations, attn, boundaries
 
 
+def _resolve_num_jobs(num_jobs: int | str) -> int:
+    """Resolve 'auto' or explicit integer num_jobs to a concrete value.
+
+    Auto-detection respects container CPU limits (cgroup v1/v2),
+    sched_getaffinity, and falls back to os.cpu_count().
+    Reserves one CPU for orchestration when more than one is available.
+    """
+    if isinstance(num_jobs, str) and num_jobs.strip().lower() == "auto":
+        available = _detect_cpu_count()
+        resolved = max(1, available - 1)
+        _LOGGER.info(
+            "[external_mfa] CPU auto-detection: available=%d, resolved_num_jobs=%d",
+            available,
+            resolved,
+        )
+        return resolved
+    value = int(num_jobs)
+    if value < 1:
+        raise ValueError(f"mfa_num_jobs must be 'auto' or >= 1, got {value}")
+    return value
+
+
+def _detect_cpu_count() -> int:
+    """Detect available CPUs respecting container limits."""
+    import os
+
+    # 1. sched_getaffinity (respects container CPU pinning)
+    try:
+        affinity = os.sched_getaffinity(0)
+        if affinity:
+            return len(affinity)
+    except (AttributeError, OSError):
+        pass
+
+    # 2. cgroup v2 cpu.max
+    try:
+        cpu_max = Path("/sys/fs/cgroup/cpu.max").read_text().strip()
+        quota, period = cpu_max.split()
+        if quota != "max" and int(quota) > 0 and int(period) > 0:
+            return int(int(quota) / int(period))
+    except (FileNotFoundError, ValueError, OSError):
+        pass
+
+    # 3. cgroup v1 cpu.cfs_quota_us / cpu.cfs_period_us
+    try:
+        quota_us = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text().strip())
+        period_us = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text().strip())
+        if quota_us > 0 and period_us > 0:
+            return int(quota_us / period_us)
+    except (FileNotFoundError, ValueError, OSError):
+        pass
+
+    # 4. fallback
+    return os.cpu_count() or 1
+
+
 def _run_mfa(
     *,
     executable: str,
@@ -520,6 +576,8 @@ def _run_mfa(
     output_dir: Path,
     temp_dir: Path,
     num_jobs: int,
+    single_speaker: bool = True,
+    use_mp: bool = True,
 ) -> None:
     executable_path = shutil.which(executable) or (executable if Path(executable).exists() else None)
     if executable_path is None:
@@ -541,13 +599,16 @@ def _run_mfa(
         "--output_format",
         "json",
         "--no_tokenization",
-        "--single_speaker",
         "--no_use_postgres",
         "--clean",
         "-j",
-        str(max(1, int(num_jobs))),
+        str(max(1, num_jobs)),
     ]
-    _LOGGER.info("[external_mfa] Running offline aligner for prepared cache")
+    if use_mp:
+        command.append("--use_mp")
+    if single_speaker:
+        command.append("--single_speaker")
+    _LOGGER.info("[external_mfa] Running offline aligner: %s", " ".join(command))
     subprocess.run(command, check=True, env=env)
 
 
@@ -560,8 +621,10 @@ def build_external_mfa_cache(
     sample_rate: int,
     hop_length: int,
     executable: str,
-    model_path: Path,
-    num_jobs: int = 4,
+    model_path: Path | str,
+    num_jobs: int | str = "auto",
+    single_speaker: bool = True,
+    use_mp: bool = True,
     runner=_run_mfa,
 ) -> dict[str, object]:
     """Build/reuse external attention + duration caches for all manifest samples.
@@ -575,6 +638,7 @@ def build_external_mfa_cache(
         raise ValueError("external MFA requires dataset_type=phoneme_features")
     cache_dir.mkdir(parents=True, exist_ok=True)
     model_path = Path(model_path)
+    resolved_jobs = _resolve_num_jobs(num_jobs)
     model_fingerprint = _model_fingerprint(model_path)
     _validate_mfa_phone_inventory(model_path)
     speaker_map = piper_config.speaker_id_map
@@ -647,7 +711,9 @@ def build_external_mfa_cache(
                 model_path=overlay,
                 output_dir=output,
                 temp_dir=tmp,
-                num_jobs=num_jobs,
+                num_jobs=resolved_jobs,
+                single_speaker=single_speaker,
+                use_mp=use_mp,
             )
             for cache_id, job in jobs.items():
                 paths = _cache_paths(cache_dir, cache_id)
