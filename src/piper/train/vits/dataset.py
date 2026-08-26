@@ -40,6 +40,8 @@ class CachedUtterance:
     speaker_id: Optional[int] = None
     stress_ids_path: Optional[Path] = None
     word_position_ids_path: Optional[Path] = None
+    hard_alignment_path: Optional[Path] = None
+    external_durations_path: Optional[Path] = None
 
 
 class DatasetType(str, Enum):
@@ -590,6 +592,8 @@ class UtteranceTensors:
     text: Optional[str] = None
     stress_ids: Optional[LongTensor] = None
     word_position_ids: Optional[LongTensor] = None
+    hard_alignment: Optional[torch.Tensor] = None
+    external_durations: Optional[LongTensor] = None
 
     @property
     def spec_length(self) -> int:
@@ -607,6 +611,8 @@ class Batch:
     speaker_ids: Optional[LongTensor] = None
     stress_ids: Optional[LongTensor] = None
     word_position_ids: Optional[LongTensor] = None
+    hard_alignment: Optional[FloatTensor] = None
+    external_durations: Optional[LongTensor] = None
 
 
 class VitsDataset(Dataset):
@@ -634,6 +640,16 @@ class VitsDataset(Dataset):
             word_position_ids=(
                 torch.load(utt.word_position_ids_path)
                 if utt.word_position_ids_path is not None
+                else None
+            ),
+            hard_alignment=(
+                torch.load(utt.hard_alignment_path)
+                if utt.hard_alignment_path is not None
+                else None
+            ),
+            external_durations=(
+                torch.load(utt.external_durations_path)
+                if utt.external_durations_path is not None
                 else None
             ),
         )
@@ -688,6 +704,40 @@ class UtteranceCollate:
         elif any(stress or word_position for stress, word_position in feature_presence):
             raise ValueError("text feature streams must be present for every utterance in a batch")
 
+        alignment_presence = [
+            (utt.hard_alignment is not None, utt.external_durations is not None)
+            for utt in utterances
+        ]
+        if any(attn != durations for attn, durations in alignment_presence):
+            raise ValueError("hard_alignment and external_durations must be present together")
+        has_hard_alignment = all(attn and durations for attn, durations in alignment_presence)
+        if has_hard_alignment:
+            for utt in utterances:
+                assert utt.hard_alignment is not None
+                assert utt.external_durations is not None
+                phoneme_length = utt.phoneme_ids.size(0)
+                spec_length = utt.spectrogram.size(1)
+                if tuple(utt.hard_alignment.shape) != (spec_length, phoneme_length):
+                    raise ValueError(
+                        "hard alignment must have shape [spectrogram_frames, phoneme_positions]"
+                    )
+                if tuple(utt.external_durations.shape) != (phoneme_length,):
+                    raise ValueError("external durations must match phoneme_ids length")
+                durations = utt.external_durations.long()
+                if torch.any(durations <= 0):
+                    raise ValueError("external alignment durations must be positive")
+                if int(durations.sum().item()) != spec_length:
+                    raise ValueError("external durations must sum to spectrogram length")
+                attn = utt.hard_alignment.float()
+                if not torch.all((attn == 0) | (attn == 1)):
+                    raise ValueError("hard alignment must be binary")
+                if not torch.all(attn.sum(dim=1) == 1):
+                    raise ValueError("every spectrogram frame must have exactly one alignment owner")
+                if not torch.equal(attn.sum(dim=0).long(), durations):
+                    raise ValueError("hard alignment column sums must equal external durations")
+        elif any(attn or durations for attn, durations in alignment_presence):
+            raise ValueError("external alignment must be present for every utterance in a batch")
+
         # Audio cannot be smaller than segment size (8192)
         max_audio_length = max(max_audio_length, self.segment_size)
 
@@ -702,9 +752,18 @@ class UtteranceCollate:
 
         stress_padded: Optional[LongTensor] = None
         word_position_padded: Optional[LongTensor] = None
+        hard_alignment_padded: Optional[FloatTensor] = None
+        external_durations_padded: Optional[LongTensor] = None
         if has_text_features:
             stress_padded = LongTensor(num_utterances, max_phonemes_length).zero_()
             word_position_padded = LongTensor(num_utterances, max_phonemes_length).zero_()
+        if has_hard_alignment:
+            hard_alignment_padded = FloatTensor(
+                num_utterances, 1, max_spec_length, max_phonemes_length
+            ).zero_()
+            external_durations_padded = LongTensor(
+                num_utterances, 1, max_phonemes_length
+            ).zero_()
 
         phoneme_lengths = LongTensor(num_utterances)
         spec_lengths = LongTensor(num_utterances)
@@ -731,6 +790,15 @@ class UtteranceCollate:
                 assert utt.stress_ids is not None and utt.word_position_ids is not None
                 stress_padded[utt_idx, :phoneme_length] = utt.stress_ids
                 word_position_padded[utt_idx, :phoneme_length] = utt.word_position_ids
+            if has_hard_alignment:
+                assert hard_alignment_padded is not None and external_durations_padded is not None
+                assert utt.hard_alignment is not None and utt.external_durations is not None
+                hard_alignment_padded[
+                    utt_idx, 0, :spec_length, :phoneme_length
+                ] = utt.hard_alignment.float()
+                external_durations_padded[
+                    utt_idx, 0, :phoneme_length
+                ] = utt.external_durations.long()
 
             spec_padded[utt_idx, :, :spec_length] = utt.spectrogram
             spec_lengths[utt_idx] = spec_length
@@ -752,4 +820,6 @@ class UtteranceCollate:
             speaker_ids=speaker_ids,
             stress_ids=stress_padded,
             word_position_ids=word_position_padded,
+            hard_alignment=hard_alignment_padded,
+            external_durations=external_durations_padded,
         )

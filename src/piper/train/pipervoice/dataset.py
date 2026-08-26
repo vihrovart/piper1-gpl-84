@@ -39,6 +39,7 @@ class PiperVoiceVitsDataModule(VitsDataModule):
         validation_csv_path: Optional[Union[str, Path]] = None,
         test_csv_path: Optional[Union[str, Path]] = None,
         prepare_workers: int = 1,
+        external_mfa: bool = False,
         **kwargs,
     ) -> None:
         """Accept piperVoice manifest settings while retaining upstream behavior."""
@@ -49,6 +50,9 @@ class PiperVoiceVitsDataModule(VitsDataModule):
         )
         self.test_csv_path = Path(test_csv_path) if test_csv_path is not None else None
         self.prepare_workers = prepare_workers
+        self.external_mfa = bool(external_mfa)
+        if self.external_mfa and self.dataset_type != DatasetType.PHONEME_FEATURES:
+            raise ValueError("external_mfa requires dataset_type=phoneme_features")
         if self.test_csv_path is not None and self.validation_csv_path is None:
             raise ValueError("test_csv_path requires validation_csv_path")
 
@@ -123,6 +127,7 @@ class PiperVoiceVitsDataModule(VitsDataModule):
 
         def load_manifest(manifest: Path) -> VitsDataset:
             utterances = []
+            dropped_external = 0
             for row in csv.reader(manifest.read_text(encoding="utf-8").splitlines(), delimiter="|"):
                 speaker_id = self.piper_config.speaker_id_map.get(row[1]) if self.is_multispeaker else None
                 _text, cache_payload = _manifest_text_and_cache_payload(
@@ -138,9 +143,18 @@ class PiperVoiceVitsDataModule(VitsDataModule):
                     self.cache_dir / f"{cache_id}.stress.pt",
                     self.cache_dir / f"{cache_id}.word_positions.pt",
                 )
+                external_paths = (
+                    self.cache_dir / f"{cache_id}.mfa_attn.pt",
+                    self.cache_dir / f"{cache_id}.mfa_durations.pt",
+                )
                 required_paths = list(paths)
                 if self.dataset_type == DatasetType.PHONEME_FEATURES:
                     required_paths.extend(feature_paths)
+                if self.external_mfa:
+                    if not all(path.exists() for path in external_paths):
+                        dropped_external += 1
+                        continue
+                    required_paths.extend(external_paths)
                 if all(path.exists() for path in required_paths):
                     text_path = self.cache_dir / f"{cache_id}.txt"
                     utterances.append(
@@ -164,8 +178,17 @@ class PiperVoiceVitsDataModule(VitsDataModule):
                                 if self.dataset_type == DatasetType.PHONEME_FEATURES
                                 else None
                             ),
+                            hard_alignment_path=(external_paths[0] if self.external_mfa else None),
+                            external_durations_path=(external_paths[1] if self.external_mfa else None),
                         )
                     )
+            if self.external_mfa:
+                _LOGGER.info(
+                    "[external_mfa] %s: using %d aligned sample(s), dropped %d without valid alignment",
+                    manifest,
+                    len(utterances),
+                    dropped_external,
+                )
             return VitsDataset(utterances)
 
         if self.validation_csv_path is None:
