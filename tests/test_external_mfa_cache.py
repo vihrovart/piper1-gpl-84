@@ -1,0 +1,97 @@
+import json
+from pathlib import Path
+
+import torch
+
+from piper.train.pipervoice.external_mfa import (
+    LogicalToken,
+    PhoneInterval,
+    _collapse_logical_phone_intervals,
+    _desired_interfaces,
+    _quantize_interfaces,
+    _word_token_groups,
+)
+
+
+def test_word_groups_keep_composite_logical_phones_atomic():
+    tokens = (
+        LogicalToken(0, "^", 0),
+        LogicalToken(1, "z", 2, ("z̪",)),
+        LogicalToken(2, "n", 3, ("n̪",)),
+        LogicalToken(3, "o", 3, ("o",)),
+        LogicalToken(4, "jə", 4, ("j", "ə")),
+        LogicalToken(5, "$", 0),
+    )
+    assert _word_token_groups(tokens) == ((1, 2, 3, 4),)
+    collapsed = _collapse_logical_phone_intervals(
+        type("Job", (), {"tokens": tokens})(),
+        [
+            PhoneInterval(0.10, 0.18, "z̪"),
+            PhoneInterval(0.18, 0.30, "n̪"),
+            PhoneInterval(0.30, 0.46, "o"),
+            PhoneInterval(0.46, 0.56, "j"),
+            PhoneInterval(0.56, 0.64, "ə"),
+        ],
+    )
+    assert collapsed[4] == (0.46, 0.64)
+
+
+def test_external_boundaries_quantize_once_and_conserve_all_vits_frames():
+    tokens = (
+        LogicalToken(0, "^", 0),
+        LogicalToken(1, "z", 1, ("z̪",)),
+        LogicalToken(2, " ", 0),
+        LogicalToken(3, "o", 1, ("o",)),
+        LogicalToken(4, "$", 0),
+    )
+    phones = {1: (0.05, 0.13), 3: (0.18, 0.34)}
+    interfaces = _desired_interfaces(tokens, phones, audio_seconds=0.40)
+    assert interfaces == [0.0, 0.05, 0.13, 0.18, 0.34, 0.40]
+    durations, attn, boundaries = _quantize_interfaces(
+        interfaces, spec_length=34, sample_rate=22050, hop_length=256
+    )
+    assert durations.numel() == len(tokens)
+    assert int(durations.sum()) == 34
+    assert torch.all(durations > 0)
+    assert tuple(attn.shape) == (34, len(tokens))
+    assert torch.all(attn.sum(1) == 1)
+    assert attn.sum(0).long().tolist() == durations.tolist()
+    assert boundaries[-1] == 34
+
+
+def test_russian_mfa_mapping_keeps_v4_composites_atomic():
+    from piper.train.pipervoice.external_mfa import V4_TO_RUSSIAN_MFA
+
+    assert V4_TO_RUSSIAN_MFA["jə"] == ("j", "ə")
+    assert V4_TO_RUSSIAN_MFA["nʲ"] == ("ɲ",)
+    assert V4_TO_RUSSIAN_MFA["ʃtʃ"] == ("ɕː",)
+    assert V4_TO_RUSSIAN_MFA["dʑ"] == ("dʐː",)
+
+
+def test_mfa_json_phone_tier_is_read_without_silence(tmp_path):
+    from piper.train.pipervoice.external_mfa import _read_mfa_phone_intervals
+
+    path = tmp_path / "alignment.json"
+    path.write_text(
+        json.dumps(
+            {
+                "tiers": {
+                    "phones": {
+                        "type": "interval",
+                        "entries": [
+                            [0.0, 0.05, "sil"],
+                            [0.05, 0.12, "n̪"],
+                            [0.12, 0.28, "o"],
+                        ],
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    intervals = _read_mfa_phone_intervals(path)
+    assert [(item.phone, item.start, item.end) for item in intervals] == [
+        ("n̪", 0.05, 0.12),
+        ("o", 0.12, 0.28),
+    ]

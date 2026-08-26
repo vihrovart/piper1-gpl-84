@@ -2,7 +2,9 @@
 
 import csv
 import json
+import logging
 import multiprocessing
+import os
 from pathlib import Path
 from typing import Optional, Union
 
@@ -13,7 +15,10 @@ from piper.phoneme_ids import DEFAULT_PHONEME_ID_MAP
 from piper.train.vits.dataset import CachedUtterance, DatasetType, UtteranceCollate, VitsDataModule, VitsDataset
 from torch.utils.data import DataLoader, Dataset, random_split
 
+from .external_mfa import build_external_mfa_cache
 from .preparation import initialize_worker, process_utterance, stable_cache_id
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _manifest_text_and_cache_payload(row: list[str], dataset_type: DatasetType) -> tuple[str, str]:
@@ -40,6 +45,9 @@ class PiperVoiceVitsDataModule(VitsDataModule):
         test_csv_path: Optional[Union[str, Path]] = None,
         prepare_workers: int = 1,
         external_mfa: bool = False,
+        mfa_executable: Optional[str] = None,
+        mfa_model_path: Optional[Union[str, Path]] = None,
+        mfa_num_jobs: int = 4,
         **kwargs,
     ) -> None:
         """Accept piperVoice manifest settings while retaining upstream behavior."""
@@ -53,6 +61,10 @@ class PiperVoiceVitsDataModule(VitsDataModule):
         self.external_mfa = bool(external_mfa)
         if self.external_mfa and self.dataset_type != DatasetType.PHONEME_FEATURES:
             raise ValueError("external_mfa requires dataset_type=phoneme_features")
+        self.mfa_executable = mfa_executable or os.environ.get("PIPER_MFA_EXECUTABLE", "mfa")
+        configured_model = mfa_model_path or os.environ.get("PIPER_MFA_MODEL_PATH")
+        self.mfa_model_path = Path(configured_model) if configured_model else None
+        self.mfa_num_jobs = max(1, int(os.environ.get("PIPER_MFA_NUM_JOBS", mfa_num_jobs)))
         if self.test_csv_path is not None and self.validation_csv_path is None:
             raise ValueError("test_csv_path requires validation_csv_path")
 
@@ -118,6 +130,23 @@ class PiperVoiceVitsDataModule(VitsDataModule):
         else:
             for task in tasks:
                 process_utterance(task)
+
+        if self.external_mfa:
+            if self.mfa_model_path is None:
+                raise RuntimeError(
+                    "external_mfa=true requires PIPER_MFA_MODEL_PATH or --data.mfa_model_path"
+                )
+            build_external_mfa_cache(
+                manifests=manifests,
+                cache_dir=self.cache_dir,
+                dataset_type=self.dataset_type,
+                piper_config=self.piper_config,
+                sample_rate=self.sample_rate,
+                hop_length=self.hop_length,
+                executable=self.mfa_executable,
+                model_path=self.mfa_model_path,
+                num_jobs=self.mfa_num_jobs,
+            )
 
     def setup(self, stage: str | None = None) -> None:
         """Load deterministic split datasets from the shared prepared cache."""
