@@ -17,7 +17,7 @@ from .vits.utils import audio_float_to_int16
 _LOGGER = logging.getLogger("piper_train.infer")
 
 
-def _compile_v4_text(text: str, phoneme_id_map):
+def _compile_v4_text(text: str, phoneme_id_map, *, intersperse_blank: bool = True):
     """Compile text through the project's one public V4 frontend entry point."""
     from src.phonemizer.sequence_compiler import compile_v4_text
 
@@ -25,6 +25,7 @@ def _compile_v4_text(text: str, phoneme_id_map):
         text,
         require_stress=False,
         id_map=phoneme_id_map,
+        intersperse_blank=intersperse_blank,
     )
 
 
@@ -81,7 +82,11 @@ def main() -> None:
         if (speaker_id is None) and (config.num_speakers > 1):
             speaker_id = 0
 
-        compiled = _compile_v4_text(text, config.phoneme_id_map)
+        compiled = _compile_v4_text(
+            text,
+            config.phoneme_id_map,
+            intersperse_blank=config.intersperse_blank,
+        )
         if not compiled.phone_ids:
             _LOGGER.warning("No phonemes for utterance %s: %s", utt_id, text)
             continue

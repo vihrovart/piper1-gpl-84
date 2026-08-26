@@ -52,6 +52,10 @@ class PiperConfig:
     noise_w_scale: float = DEFAULT_NOISE_W_SCALE
     sdp_ratio: float = DEFAULT_SDP_RATIO
 
+    # V4 frontend topology. Standard VITS uses synthetic inter-phone blanks;
+    # external-MFA training can use the semantic blankless timeline instead.
+    intersperse_blank: bool = True
+
     hop_length: int = DEFAULT_HOP_LENGTH
 
     vowel_clusters: Optional[Set[Tuple[str, ...]]] = None
@@ -78,6 +82,7 @@ class PiperConfig:
             length_scale=inference.get("length_scale", DEFAULT_LENGTH_SCALE),
             noise_w_scale=inference.get("noise_w", DEFAULT_NOISE_W_SCALE),
             sdp_ratio=inference.get("sdp_ratio", DEFAULT_SDP_RATIO),
+            intersperse_blank=bool(config.get("intersperse_blank", True)),
             #
             espeak_voice=config["espeak"]["voice"],
             phoneme_id_map=config["phoneme_id_map"],
@@ -114,6 +119,7 @@ class PiperConfig:
                 "sdp_ratio": self.sdp_ratio,
             },
             "phoneme_id_map": self.phoneme_id_map,
+            "intersperse_blank": self.intersperse_blank,
             "speaker_id_map": self.speaker_id_map,
             "hop_length": self.hop_length,
             "default_speaker_id": self.default_speaker_id,

@@ -284,6 +284,7 @@ def _probe_inputs(model, text: str):
             text,
             require_stress=False,
             id_map=config.phoneme_id_map,
+            intersperse_blank=bool(getattr(config, "intersperse_blank", True)),
         )
         return {
             "phoneme_ids": list(compiled.phone_ids),

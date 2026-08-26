@@ -45,6 +45,7 @@ class PiperVoiceVitsDataModule(VitsDataModule):
         test_csv_path: Optional[Union[str, Path]] = None,
         prepare_workers: int = 1,
         external_mfa: bool = False,
+        intersperse_blank: bool = True,
         mfa_executable: Optional[str] = None,
         mfa_model_path: Optional[Union[str, Path]] = None,
         mfa_num_jobs: int = 4,
@@ -59,6 +60,9 @@ class PiperVoiceVitsDataModule(VitsDataModule):
         self.test_csv_path = Path(test_csv_path) if test_csv_path is not None else None
         self.prepare_workers = prepare_workers
         self.external_mfa = bool(external_mfa)
+        self.intersperse_blank = bool(intersperse_blank)
+        if self.external_mfa and self.intersperse_blank:
+            raise ValueError("external_mfa requires intersperse_blank=false")
         if self.external_mfa and self.dataset_type != DatasetType.PHONEME_FEATURES:
             raise ValueError("external_mfa requires dataset_type=phoneme_features")
         self.mfa_executable = mfa_executable or os.environ.get("PIPER_MFA_EXECUTABLE", "mfa")
@@ -92,6 +96,7 @@ class PiperVoiceVitsDataModule(VitsDataModule):
             phoneme_type=self.phoneme_type,
             piper_version="1.6.0",
             vowel_clusters=self.vowel_clusters,
+            intersperse_blank=self.intersperse_blank,
         )
         manifests = [self.csv_path]
         if self.validation_csv_path is not None:
