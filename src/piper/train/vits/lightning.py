@@ -134,6 +134,7 @@ class VitsModel(L.LightningModule):
             raise ValueError("dual_duration_predictor requires use_sdp=True")
 
         self.automatic_optimization = False
+        self._logged_external_mfa_teacher = False
 
         self.batch_size = batch_size
 
@@ -216,6 +217,9 @@ class VitsModel(L.LightningModule):
 
     def _compute_loss(self, batch: Batch):
         # g step
+        if batch.hard_alignment is not None and not self._logged_external_mfa_teacher:
+            _LOGGER.info("[external_mfa] teacher=mfa batch_size=%d", batch.phoneme_ids.size(0))
+            self._logged_external_mfa_teacher = True
         x, x_lengths, y, _, spec, spec_lengths, speaker_ids = (
             batch.phoneme_ids,
             batch.phoneme_lengths,

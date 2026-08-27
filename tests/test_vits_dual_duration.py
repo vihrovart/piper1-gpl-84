@@ -1,7 +1,12 @@
 import torch
 import pytest
+import inspect
 
 from piper.train.vits.models import SynthesizerTrn
+
+
+def test_synthesizer_forward_accepts_external_hard_alignment():
+    assert "hard_alignment" in inspect.signature(SynthesizerTrn.forward).parameters
 
 
 def _model(*, dual: bool = True) -> SynthesizerTrn:

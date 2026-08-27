@@ -340,18 +340,18 @@ def _make_hf_model_overlay(model_path: Path, target: Path, dictionary_rows: Sequ
     return target
 
 
-def _make_job(cache_dir: Path, row: list[str], dataset_type: DatasetType, speaker_id: int | None, id_map: Mapping[str, Sequence[int]]) -> AlignmentJob:
+def _make_job(source_cache_dir: Path, row: list[str], dataset_type: DatasetType, speaker_id: int | None, id_map: Mapping[str, Sequence[int]]) -> AlignmentJob:
     if dataset_type != DatasetType.PHONEME_FEATURES or len(row) < 5:
         raise ExternalAlignmentError("external MFA requires phoneme_features manifest rows")
     text, phoneme_ids_str, stress_ids_str, word_position_ids_str = row[-4:]
     cache_payload = "|".join(row[-4:])
     cache_id = stable_cache_id(row[0], cache_payload, speaker_id)
     paths = {
-        "phonemes": cache_dir / f"{cache_id}.phonemes.pt",
-        "audio": cache_dir / f"{cache_id}.audio.pt",
-        "spec": cache_dir / f"{cache_id}.spec.pt",
-        "stress": cache_dir / f"{cache_id}.stress.pt",
-        "word": cache_dir / f"{cache_id}.word_positions.pt",
+        "phonemes": source_cache_dir / f"{cache_id}.phonemes.pt",
+        "audio": source_cache_dir / f"{cache_id}.audio.pt",
+        "spec": source_cache_dir / f"{cache_id}.spec.pt",
+        "stress": source_cache_dir / f"{cache_id}.stress.pt",
+        "word": source_cache_dir / f"{cache_id}.word_positions.pt",
     }
     missing = [str(path) for path in paths.values() if not path.exists()]
     if missing:
@@ -615,7 +615,8 @@ def _run_mfa(
 def build_external_mfa_cache(
     *,
     manifests: Sequence[Path],
-    cache_dir: Path,
+    source_cache_dir: Path,
+    mfa_cache_dir: Path,
     dataset_type: DatasetType,
     piper_config: PiperConfig,
     sample_rate: int,
@@ -636,7 +637,8 @@ def build_external_mfa_cache(
     """
     if dataset_type != DatasetType.PHONEME_FEATURES:
         raise ValueError("external MFA requires dataset_type=phoneme_features")
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    source_cache_dir = Path(source_cache_dir)
+    mfa_cache_dir.mkdir(parents=True, exist_ok=True)
     model_path = Path(model_path)
     resolved_jobs = _resolve_num_jobs(num_jobs)
     model_fingerprint = _model_fingerprint(model_path)
@@ -656,7 +658,7 @@ def build_external_mfa_cache(
             if speaker_map and row[1] not in speaker_map:
                 speaker_id = None
             try:
-                job = _make_job(cache_dir, row, dataset_type, speaker_id, piper_config.phoneme_id_map)
+                job = _make_job(source_cache_dir, row, dataset_type, speaker_id, piper_config.phoneme_id_map)
                 if job.cache_id in jobs:
                     continue
                 spec_length = int(torch.load(job.spec_path, map_location="cpu").shape[1])
@@ -667,7 +669,7 @@ def build_external_mfa_cache(
                     sample_rate=sample_rate,
                     hop_length=hop_length,
                 )
-                paths = _cache_paths(cache_dir, job.cache_id)
+                paths = _cache_paths(mfa_cache_dir, job.cache_id)
                 if _cached_alignment_is_current(paths, fingerprint):
                     cached += 1
                     continue
@@ -683,12 +685,17 @@ def build_external_mfa_cache(
                 cache_payload = "|".join(row[-4:]) if len(row) >= 5 else row[-1]
                 cache_id = stable_cache_id(row[0], cache_payload, speaker_id)
                 reason = str(exc)
+                if reason.startswith("missing prepared cache file(s):"):
+                    raise RuntimeError(
+                        "Normal Piper/V4 cache is incomplete before MFA preflight: "
+                        f"{reason}"
+                    ) from exc
                 invalid[cache_id] = reason
-                _write_invalid(_cache_paths(cache_dir, cache_id), reason=reason)
+                _write_invalid(_cache_paths(mfa_cache_dir, cache_id), reason=reason)
 
     aligned = 0
     if jobs:
-        with tempfile.TemporaryDirectory(prefix="piper-mfa-", dir=cache_dir) as tmp_name:
+        with tempfile.TemporaryDirectory(prefix="piper-mfa-", dir=mfa_cache_dir) as tmp_name:
             tmp = Path(tmp_name)
             corpus = tmp / "corpus"
             output = tmp / "output"
@@ -716,7 +723,7 @@ def build_external_mfa_cache(
                 use_mp=use_mp,
             )
             for cache_id, job in jobs.items():
-                paths = _cache_paths(cache_dir, cache_id)
+                paths = _cache_paths(mfa_cache_dir, cache_id)
                 try:
                     json_path = output / f"{cache_id}.json"
                     if not json_path.exists():
@@ -783,7 +790,7 @@ def build_external_mfa_cache(
         "invalid": len(invalid),
         "invalid_samples": invalid,
     }
-    (cache_dir / "external_mfa_summary.json").write_text(
+    (mfa_cache_dir / "external_mfa_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"
     )
     _LOGGER.info(

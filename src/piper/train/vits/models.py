@@ -782,6 +782,7 @@ class SynthesizerTrn(nn.Module):
         sid=None,
         stress_ids=None,
         word_position_ids=None,
+        hard_alignment=None,
     ):
         # Import here so we can avoid building the module for inference only
         from . import monotonic_align

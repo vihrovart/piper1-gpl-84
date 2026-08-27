@@ -4,7 +4,6 @@ import csv
 import json
 import logging
 import multiprocessing
-import os
 from pathlib import Path
 from typing import Optional, Union
 
@@ -45,10 +44,8 @@ class PiperVoiceVitsDataModule(VitsDataModule):
         test_csv_path: Optional[Union[str, Path]] = None,
         prepare_workers: int = 1,
         external_mfa: bool = False,
+        mfa_cache_dir: Optional[Union[str, Path]] = None,
         intersperse_blank: bool = True,
-        mfa_executable: Optional[str] = None,
-        mfa_model_path: Optional[Union[str, Path]] = None,
-        mfa_num_jobs: int = 4,
         **kwargs,
     ) -> None:
         """Accept piperVoice manifest settings while retaining upstream behavior."""
@@ -60,15 +57,14 @@ class PiperVoiceVitsDataModule(VitsDataModule):
         self.test_csv_path = Path(test_csv_path) if test_csv_path is not None else None
         self.prepare_workers = prepare_workers
         self.external_mfa = bool(external_mfa)
+        self.mfa_cache_dir = Path(mfa_cache_dir) if mfa_cache_dir is not None else None
         self.intersperse_blank = bool(intersperse_blank)
         if self.external_mfa and self.intersperse_blank:
             raise ValueError("external_mfa requires intersperse_blank=false")
         if self.external_mfa and self.dataset_type != DatasetType.PHONEME_FEATURES:
             raise ValueError("external_mfa requires dataset_type=phoneme_features")
-        self.mfa_executable = mfa_executable or os.environ.get("PIPER_MFA_EXECUTABLE", "mfa")
-        configured_model = mfa_model_path or os.environ.get("PIPER_MFA_MODEL_PATH")
-        self.mfa_model_path = Path(configured_model) if configured_model else None
-        self.mfa_num_jobs = max(1, int(os.environ.get("PIPER_MFA_NUM_JOBS", mfa_num_jobs)))
+        if self.external_mfa and self.mfa_cache_dir is None:
+            raise ValueError("external_mfa requires mfa_cache_dir")
         if self.test_csv_path is not None and self.validation_csv_path is None:
             raise ValueError("test_csv_path requires validation_csv_path")
 
@@ -168,9 +164,10 @@ class PiperVoiceVitsDataModule(VitsDataModule):
                     )
                     cache_id = stable_cache_id(row[0], cache_payload, speaker_id)
 
-                    attn_path = self.cache_dir / f"{cache_id}.mfa_attn.pt"
-                    durations_path = self.cache_dir / f"{cache_id}.mfa_durations.pt"
-                    invalid_path = self.cache_dir / f"{cache_id}.mfa_invalid.json"
+                    assert self.mfa_cache_dir is not None
+                    attn_path = self.mfa_cache_dir / f"{cache_id}.mfa_attn.pt"
+                    durations_path = self.mfa_cache_dir / f"{cache_id}.mfa_durations.pt"
+                    invalid_path = self.mfa_cache_dir / f"{cache_id}.mfa_invalid.json"
 
                     if invalid_path.exists():
                         invalid_samples += 1
@@ -228,9 +225,9 @@ class PiperVoiceVitsDataModule(VitsDataModule):
                     self.cache_dir / f"{cache_id}.word_positions.pt",
                 )
                 external_paths = (
-                    self.cache_dir / f"{cache_id}.mfa_attn.pt",
-                    self.cache_dir / f"{cache_id}.mfa_durations.pt",
-                )
+                    self.mfa_cache_dir / f"{cache_id}.mfa_attn.pt",
+                    self.mfa_cache_dir / f"{cache_id}.mfa_durations.pt",
+                ) if self.mfa_cache_dir is not None else ()
                 required_paths = list(paths)
                 if self.dataset_type == DatasetType.PHONEME_FEATURES:
                     required_paths.extend(feature_paths)
