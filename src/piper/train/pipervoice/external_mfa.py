@@ -28,11 +28,19 @@ import torch
 from piper.config import PiperConfig
 from piper.train.vits.dataset import DatasetType
 
+from .mfa_teacher_modes import (
+    CONTROLLED_BLANK_MODE,
+    LEGACY_MODE,
+    FPN_MODE,
+    project_controlled_blanks,
+    semantic_token_indices,
+    validate_vits11_mode,
+)
 from .preparation import stable_cache_id
 
 _LOGGER = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 PHONE_MAP_VERSION = 1
 BOS = "^"
 EOS = "$"
@@ -133,10 +141,8 @@ def _logical_tokens(
             raise ExternalAlignmentError(f"unknown V4 phoneme id: {phone_id}")
         word_position = int(word_position)
         if symbol == PAD:
-            raise ExternalAlignmentError(
-                "external MFA requires a blankless V4 timeline; found canonical '_'"
-            )
-        if word_position:
+            tokens.append(LogicalToken(index, symbol, word_position))
+        elif word_position:
             mapped = V4_TO_RUSSIAN_MFA.get(symbol)
             if mapped is None:
                 raise ExternalAlignmentError(
@@ -159,6 +165,8 @@ def _word_token_groups(tokens: Sequence[LogicalToken]) -> tuple[tuple[int, ...],
     words: list[tuple[int, ...]] = []
     current: list[int] = []
     for token in tokens:
+        if token.symbol == PAD:
+            continue
         pos = token.word_position
         if pos == 0:
             if current:
@@ -251,6 +259,8 @@ def _sample_fingerprint(
     model_fingerprint: str,
     sample_rate: int,
     hop_length: int,
+    vits11_mode: str,
+    width_blanks: int,
 ) -> str:
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -261,6 +271,8 @@ def _sample_fingerprint(
         "sample_rate": sample_rate,
         "hop_length": hop_length,
         "model_fingerprint": model_fingerprint,
+        "vits11_mode": vits11_mode,
+        "width_blanks": width_blanks,
     }
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -626,6 +638,8 @@ def build_external_mfa_cache(
     num_jobs: int | str = "auto",
     single_speaker: bool = True,
     use_mp: bool = True,
+    vits11_mode: str = LEGACY_MODE,
+    width_blanks: int = 2,
     runner=_run_mfa,
 ) -> dict[str, object]:
     """Build/reuse external attention + duration caches for all manifest samples.
@@ -637,6 +651,7 @@ def build_external_mfa_cache(
     """
     if dataset_type != DatasetType.PHONEME_FEATURES:
         raise ValueError("external MFA requires dataset_type=phoneme_features")
+    vits11_mode, width_blanks = validate_vits11_mode(vits11_mode, width_blanks)
     source_cache_dir = Path(source_cache_dir)
     mfa_cache_dir.mkdir(parents=True, exist_ok=True)
     model_path = Path(model_path)
@@ -668,6 +683,8 @@ def build_external_mfa_cache(
                     model_fingerprint=model_fingerprint,
                     sample_rate=sample_rate,
                     hop_length=hop_length,
+                    vits11_mode=vits11_mode,
+                    width_blanks=width_blanks,
                 )
                 paths = _cache_paths(mfa_cache_dir, job.cache_id)
                 if _cached_alignment_is_current(paths, fingerprint):
@@ -735,19 +752,39 @@ def build_external_mfa_cache(
                     collapsed = _collapse_logical_phone_intervals(job, intervals)
                     audio = torch.load(job.audio_path, map_location="cpu")
                     audio_seconds = float(audio.numel()) / float(sample_rate)
-                    interfaces = _desired_interfaces(job.tokens, collapsed, audio_seconds)
+                    semantic_tokens = tuple(
+                        job.tokens[index] for index in semantic_token_indices(job.tokens)
+                    )
+                    interfaces = _desired_interfaces(
+                        semantic_tokens, collapsed, audio_seconds
+                    )
                     spec_length = int(torch.load(job.spec_path, map_location="cpu").shape[1])
-                    durations, attn, frame_boundaries = _quantize_interfaces(
+                    semantic_durations, semantic_attn, frame_boundaries = _quantize_interfaces(
                         interfaces,
                         spec_length=spec_length,
                         sample_rate=sample_rate,
                         hop_length=hop_length,
                     )
+                    blank_donations = ()
+                    if vits11_mode == CONTROLLED_BLANK_MODE:
+                        durations, attn, blank_donations = project_controlled_blanks(
+                            semantic_durations,
+                            job.tokens,
+                            width_blanks=width_blanks,
+                        )
+                    else:
+                        if any(token.symbol == PAD for token in job.tokens):
+                            raise ExternalAlignmentError(
+                                f"vits11_mode={vits11_mode!r} requires blankless V4 cache"
+                            )
+                        durations, attn = semantic_durations, semantic_attn
                     torch.save(attn, paths["attn"])
                     torch.save(durations, paths["durations"])
                     meta = {
                         "schema_version": SCHEMA_VERSION,
                         "source": "mfa",
+                        "vits11_mode": vits11_mode,
+                        "width_blanks": width_blanks,
                         "fingerprint": fingerprints[cache_id],
                         "model_fingerprint": model_fingerprint,
                         "phone_map_version": PHONE_MAP_VERSION,
@@ -768,6 +805,9 @@ def build_external_mfa_cache(
                         "mfa_phone_intervals": [interval.__dict__ for interval in intervals],
                         "desired_interfaces_seconds": interfaces,
                         "frame_boundaries": frame_boundaries,
+                        "controlled_blank_donations": [
+                            donation.__dict__ for donation in blank_donations
+                        ],
                     }
                     paths["meta"].write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
                     paths["invalid"].unlink(missing_ok=True)
@@ -789,6 +829,8 @@ def build_external_mfa_cache(
         "aligned": aligned,
         "invalid": len(invalid),
         "invalid_samples": invalid,
+        "vits11_mode": vits11_mode,
+        "width_blanks": width_blanks,
     }
     (mfa_cache_dir / "external_mfa_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"

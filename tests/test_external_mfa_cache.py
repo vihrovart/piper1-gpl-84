@@ -11,6 +11,7 @@ from piper.train.pipervoice.external_mfa import (
     _quantize_interfaces,
     _word_token_groups,
 )
+from piper.train.pipervoice.mfa_teacher_modes import project_controlled_blanks
 
 
 def test_word_groups_keep_composite_logical_phones_atomic():
@@ -34,6 +35,27 @@ def test_word_groups_keep_composite_logical_phones_atomic():
         ],
     )
     assert collapsed[4] == (0.46, 0.64)
+
+
+def test_word_groups_ignore_canonical_blanks_in_controlled_mode():
+    tokens = (
+        LogicalToken(0, "^", 0),
+        LogicalToken(1, "_", 0),
+        LogicalToken(2, "z", 2, ("z̪",)),
+        LogicalToken(3, "_", 0),
+        LogicalToken(4, "n", 3, ("n̪",)),
+        LogicalToken(5, "_", 0),
+        LogicalToken(6, "o", 4, ("o",)),
+        LogicalToken(7, "_", 0),
+        LogicalToken(8, "$", 0),
+    )
+    assert _word_token_groups(tokens) == ((2, 4, 6),)
+    durations, attn, _donations = project_controlled_blanks(
+        torch.LongTensor([5, 15, 3, 8, 4]), tokens, width_blanks=2
+    )
+    assert durations[1::2].tolist() == [2, 2, 2, 2]
+    assert int(durations.sum()) == 35
+    assert tuple(attn.shape) == (35, len(tokens))
 
 
 def test_external_boundaries_quantize_once_and_conserve_all_vits_frames():
