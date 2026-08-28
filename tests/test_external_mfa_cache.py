@@ -117,3 +117,35 @@ def test_mfa_json_phone_tier_is_read_without_silence(tmp_path):
         ("n̪", 0.05, 0.12),
         ("o", 0.12, 0.28),
     ]
+
+
+def test_controlled_teacher_adaptive_projection_preserves_sample_with_short_pair():
+    from piper.train.pipervoice.mfa_teacher_modes import CONTROLLED_BLANK_ADAPTIVE
+
+    tokens = (
+        LogicalToken(0, "a", 1, ("a",)),
+        LogicalToken(1, "_", 0),
+        LogicalToken(2, "b", 1, ("b",)),
+    )
+    durations, attn, donations = project_controlled_blanks(
+        torch.LongTensor([1, 2]),
+        tokens,
+        width_blanks=2,
+        policy=CONTROLLED_BLANK_ADAPTIVE,
+    )
+    assert durations.tolist() == [1, 1, 1]
+    assert donations[0].actual_frames == 1
+    assert attn.sum(0).long().tolist() == durations.tolist()
+
+
+def test_controlled_teacher_exact_projection_splits_two_by_two_pair():
+    tokens = (
+        LogicalToken(0, "a", 1, ("a",)),
+        LogicalToken(1, "_", 0),
+        LogicalToken(2, "b", 1, ("b",)),
+    )
+    durations, _attn, donations = project_controlled_blanks(
+        torch.LongTensor([2, 2]), tokens, width_blanks=2, policy="strict"
+    )
+    assert durations.tolist() == [1, 2, 1]
+    assert (donations[0].left_frames, donations[0].right_frames) == (1, 1)

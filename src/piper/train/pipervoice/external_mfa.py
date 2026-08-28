@@ -29,11 +29,13 @@ from piper.config import PiperConfig
 from piper.train.vits.dataset import DatasetType
 
 from .mfa_teacher_modes import (
+    CONTROLLED_BLANK_ADAPTIVE,
     CONTROLLED_BLANK_MODE,
     LEGACY_MODE,
     FPN_MODE,
     project_controlled_blanks,
     semantic_token_indices,
+    validate_controlled_blank_policy,
     validate_vits11_mode,
 )
 from .preparation import stable_cache_id
@@ -261,6 +263,7 @@ def _sample_fingerprint(
     hop_length: int,
     teacher_projection: str,
     width_blanks: int,
+    controlled_blank_policy: str,
 ) -> str:
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -274,6 +277,8 @@ def _sample_fingerprint(
         "teacher_projection": teacher_projection,
         "width_blanks": width_blanks if teacher_projection == CONTROLLED_BLANK_MODE else None,
     }
+    if teacher_projection == CONTROLLED_BLANK_MODE:
+        payload["controlled_blank_policy"] = controlled_blank_policy
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -640,6 +645,7 @@ def build_external_mfa_cache(
     use_mp: bool = True,
     vits11_mode: str = LEGACY_MODE,
     width_blanks: int = 2,
+    controlled_blank_policy: str = CONTROLLED_BLANK_ADAPTIVE,
     runner=_run_mfa,
 ) -> dict[str, object]:
     """Build/reuse external attention + duration caches for all manifest samples.
@@ -652,6 +658,7 @@ def build_external_mfa_cache(
     if dataset_type != DatasetType.PHONEME_FEATURES:
         raise ValueError("external MFA requires dataset_type=phoneme_features")
     vits11_mode, width_blanks = validate_vits11_mode(vits11_mode, width_blanks)
+    controlled_blank_policy = validate_controlled_blank_policy(controlled_blank_policy)
     teacher_projection = (
         CONTROLLED_BLANK_MODE
         if vits11_mode == CONTROLLED_BLANK_MODE
@@ -668,6 +675,12 @@ def build_external_mfa_cache(
     invalid: dict[str, str] = {}
     cached = 0
     fingerprints: dict[str, str] = {}
+    controlled_blank_width_counts: dict[str, int] = (
+        {str(blank_width): 0 for blank_width in range(width_blanks, 0, -1)}
+        if teacher_projection == CONTROLLED_BLANK_MODE
+        else {}
+    )
+    controlled_blank_zero_semantic_count = 0
     for manifest in manifests:
         if manifest is None or not Path(manifest).exists():
             continue
@@ -690,10 +703,28 @@ def build_external_mfa_cache(
                     hop_length=hop_length,
                     teacher_projection=teacher_projection,
                     width_blanks=width_blanks,
+                    controlled_blank_policy=controlled_blank_policy,
                 )
                 paths = _cache_paths(mfa_cache_dir, job.cache_id)
                 if _cached_alignment_is_current(paths, fingerprint):
                     cached += 1
+                    if teacher_projection == CONTROLLED_BLANK_MODE:
+                        try:
+                            cached_meta = json.loads(paths["meta"].read_text(encoding="utf-8"))
+                            for blank_width, count in cached_meta.get(
+                                "controlled_blank_width_counts", {}
+                            ).items():
+                                controlled_blank_width_counts[str(blank_width)] = (
+                                    controlled_blank_width_counts.get(str(blank_width), 0)
+                                    + int(count)
+                                )
+                            controlled_blank_zero_semantic_count += len(
+                                cached_meta.get("controlled_blank_zero_semantic_states", [])
+                            )
+                        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                            # Fingerprint validation already proved the cache usable;
+                            # summary statistics must never invalidate a sample.
+                            pass
                     continue
                 cached_invalid_reason = _cached_invalid_is_current(paths, fingerprint)
                 if cached_invalid_reason is not None:
@@ -776,6 +807,7 @@ def build_external_mfa_cache(
                             semantic_durations,
                             job.tokens,
                             width_blanks=width_blanks,
+                            policy=controlled_blank_policy,
                         )
                     else:
                         if any(token.symbol == PAD for token in job.tokens):
@@ -796,6 +828,11 @@ def build_external_mfa_cache(
                         "teacher_projection": teacher_projection,
                         "width_blanks": (
                             width_blanks
+                            if teacher_projection == CONTROLLED_BLANK_MODE
+                            else None
+                        ),
+                        "controlled_blank_policy": (
+                            controlled_blank_policy
                             if teacher_projection == CONTROLLED_BLANK_MODE
                             else None
                         ),
@@ -820,12 +857,33 @@ def build_external_mfa_cache(
                         "desired_interfaces_seconds": interfaces,
                         "semantic_frame_boundaries": frame_boundaries,
                         "frame_boundaries": full_frame_boundaries,
+                        "controlled_blank_width_counts": {
+                            str(blank_width): sum(
+                                1 for donation in blank_donations
+                                if donation.actual_frames == blank_width
+                            )
+                            for blank_width in range(width_blanks, 0, -1)
+                        } if teacher_projection == CONTROLLED_BLANK_MODE else {},
+                        "controlled_blank_zero_semantic_states": [
+                            {"index": token.index, "symbol": token.symbol}
+                            for token in job.tokens
+                            if token.symbol != PAD and int(durations[token.index].item()) == 0
+                        ] if teacher_projection == CONTROLLED_BLANK_MODE else [],
                         "controlled_blank_donations": [
                             donation.__dict__ for donation in blank_donations
                         ],
                     }
                     paths["meta"].write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
                     paths["invalid"].unlink(missing_ok=True)
+                    if teacher_projection == CONTROLLED_BLANK_MODE:
+                        for blank_width, count in meta["controlled_blank_width_counts"].items():
+                            controlled_blank_width_counts[str(blank_width)] = (
+                                controlled_blank_width_counts.get(str(blank_width), 0)
+                                + int(count)
+                            )
+                        controlled_blank_zero_semantic_count += len(
+                            meta["controlled_blank_zero_semantic_states"]
+                        )
                     aligned += 1
                 except Exception as exc:
                     reason = str(exc)
@@ -848,6 +906,11 @@ def build_external_mfa_cache(
         "width_blanks": (
             width_blanks if teacher_projection == CONTROLLED_BLANK_MODE else None
         ),
+        "controlled_blank_policy": (
+            controlled_blank_policy if teacher_projection == CONTROLLED_BLANK_MODE else None
+        ),
+        "controlled_blank_width_counts": controlled_blank_width_counts,
+        "controlled_blank_zero_semantic_count": controlled_blank_zero_semantic_count,
     }
     (mfa_cache_dir / "external_mfa_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"

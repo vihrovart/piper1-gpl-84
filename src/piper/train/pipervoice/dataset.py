@@ -14,7 +14,12 @@ from piper.phoneme_ids import DEFAULT_PHONEME_ID_MAP
 from piper.train.vits.dataset import CachedUtterance, DatasetType, UtteranceCollate, VitsDataModule, VitsDataset
 from torch.utils.data import DataLoader, Dataset, random_split
 
-from .mfa_teacher_modes import CONTROLLED_BLANK_MODE, validate_vits11_mode
+from .mfa_teacher_modes import (
+    CONTROLLED_BLANK_ADAPTIVE,
+    CONTROLLED_BLANK_MODE,
+    validate_controlled_blank_policy,
+    validate_vits11_mode,
+)
 from .preparation import initialize_worker, process_utterance, stable_cache_id
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,6 +53,7 @@ class PiperVoiceVitsDataModule(VitsDataModule):
         intersperse_blank: bool = True,
         vits11_mode: str = "legacy",
         width_blanks: int = 2,
+        controlled_blank_policy: str = CONTROLLED_BLANK_ADAPTIVE,
         **kwargs,
     ) -> None:
         """Accept piperVoice manifest settings while retaining upstream behavior."""
@@ -63,6 +69,9 @@ class PiperVoiceVitsDataModule(VitsDataModule):
         self.intersperse_blank = bool(intersperse_blank)
         self.vits11_mode, self.width_blanks = validate_vits11_mode(
             vits11_mode, width_blanks
+        )
+        self.controlled_blank_policy = validate_controlled_blank_policy(
+            controlled_blank_policy
         )
         expected_blanks = self.vits11_mode == CONTROLLED_BLANK_MODE
         self.teacher_projection = (
@@ -197,7 +206,11 @@ class PiperVoiceVitsDataModule(VitsDataModule):
                             != self.teacher_projection
                             or (
                                 self.teacher_projection == CONTROLLED_BLANK_MODE
-                                and int(meta.get("width_blanks", -1)) != self.width_blanks
+                                and (
+                                    int(meta.get("width_blanks", -1)) != self.width_blanks
+                                    or str(meta.get("controlled_blank_policy", ""))
+                                    != self.controlled_blank_policy
+                                )
                             )
                         ):
                             missing_cache += 1
