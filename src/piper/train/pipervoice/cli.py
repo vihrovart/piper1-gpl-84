@@ -22,6 +22,8 @@ class PiperVoiceLightningCLI(LightningCLI):
         parser.link_arguments("model.hop_length", "data.hop_length")
         parser.link_arguments("model.win_length", "data.win_length")
         parser.link_arguments("model.segment_size", "data.segment_size")
+        parser.link_arguments("model.vits11_mode", "data.vits11_mode")
+        parser.link_arguments("model.width_blanks", "data.width_blanks")
 
 
 def main() -> None:

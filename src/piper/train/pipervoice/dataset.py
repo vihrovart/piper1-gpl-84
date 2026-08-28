@@ -14,7 +14,7 @@ from piper.phoneme_ids import DEFAULT_PHONEME_ID_MAP
 from piper.train.vits.dataset import CachedUtterance, DatasetType, UtteranceCollate, VitsDataModule, VitsDataset
 from torch.utils.data import DataLoader, Dataset, random_split
 
-from .external_mfa import build_external_mfa_cache
+from .mfa_teacher_modes import CONTROLLED_BLANK_MODE, validate_vits11_mode
 from .preparation import initialize_worker, process_utterance, stable_cache_id
 
 _LOGGER = logging.getLogger(__name__)
@@ -46,6 +46,8 @@ class PiperVoiceVitsDataModule(VitsDataModule):
         external_mfa: bool = False,
         mfa_cache_dir: Optional[Union[str, Path]] = None,
         intersperse_blank: bool = True,
+        vits11_mode: str = "legacy",
+        width_blanks: int = 2,
         **kwargs,
     ) -> None:
         """Accept piperVoice manifest settings while retaining upstream behavior."""
@@ -59,8 +61,15 @@ class PiperVoiceVitsDataModule(VitsDataModule):
         self.external_mfa = bool(external_mfa)
         self.mfa_cache_dir = Path(mfa_cache_dir) if mfa_cache_dir is not None else None
         self.intersperse_blank = bool(intersperse_blank)
-        if self.external_mfa and self.intersperse_blank:
-            raise ValueError("external_mfa requires intersperse_blank=false")
+        self.vits11_mode, self.width_blanks = validate_vits11_mode(
+            vits11_mode, width_blanks
+        )
+        expected_blanks = self.vits11_mode == CONTROLLED_BLANK_MODE
+        if self.external_mfa and self.intersperse_blank != expected_blanks:
+            raise ValueError(
+                f"external_mfa vits11_mode={self.vits11_mode!r} requires "
+                f"intersperse_blank={str(expected_blanks).lower()}"
+            )
         if self.external_mfa and self.dataset_type != DatasetType.PHONEME_FEATURES:
             raise ValueError("external_mfa requires dataset_type=phoneme_features")
         if self.external_mfa and self.mfa_cache_dir is None:
@@ -167,13 +176,25 @@ class PiperVoiceVitsDataModule(VitsDataModule):
                     assert self.mfa_cache_dir is not None
                     attn_path = self.mfa_cache_dir / f"{cache_id}.mfa_attn.pt"
                     durations_path = self.mfa_cache_dir / f"{cache_id}.mfa_durations.pt"
+                    meta_path = self.mfa_cache_dir / f"{cache_id}.mfa_alignment.json"
                     invalid_path = self.mfa_cache_dir / f"{cache_id}.mfa_invalid.json"
 
                     if invalid_path.exists():
                         invalid_samples += 1
                         continue
 
-                    if attn_path.exists() and durations_path.exists():
+                    if attn_path.exists() and durations_path.exists() and meta_path.exists():
+                        try:
+                            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        except (OSError, json.JSONDecodeError):
+                            missing_cache += 1
+                            continue
+                        if (
+                            str(meta.get("vits11_mode", "legacy")) != self.vits11_mode
+                            or int(meta.get("width_blanks", 2)) != self.width_blanks
+                        ):
+                            missing_cache += 1
+                            continue
                         valid_samples += 1
                         continue
 
