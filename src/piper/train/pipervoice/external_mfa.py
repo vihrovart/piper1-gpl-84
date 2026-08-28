@@ -778,6 +778,11 @@ def build_external_mfa_cache(
                                 f"vits11_mode={vits11_mode!r} requires blankless V4 cache"
                             )
                         durations, attn = semantic_durations, semantic_attn
+                    full_frame_boundaries = [0]
+                    for duration in durations.tolist():
+                        full_frame_boundaries.append(
+                            full_frame_boundaries[-1] + int(duration)
+                        )
                     torch.save(attn, paths["attn"])
                     torch.save(durations, paths["durations"])
                     meta = {
@@ -804,7 +809,8 @@ def build_external_mfa_cache(
                         ],
                         "mfa_phone_intervals": [interval.__dict__ for interval in intervals],
                         "desired_interfaces_seconds": interfaces,
-                        "frame_boundaries": frame_boundaries,
+                        "semantic_frame_boundaries": frame_boundaries,
+                        "frame_boundaries": full_frame_boundaries,
                         "controlled_blank_donations": [
                             donation.__dict__ for donation in blank_donations
                         ],

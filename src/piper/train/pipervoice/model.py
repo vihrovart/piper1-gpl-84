@@ -261,6 +261,9 @@ class PiperVoiceVitsModel(VitsModel):
         topology_changed = False
         current_state = self.state_dict()
 
+        if source_vits11_mode != target_vits11_mode:
+            topology_changed = True
+
         if source_use_mrd != target_use_mrd:
             topology_changed = True
             if target_use_mrd:
