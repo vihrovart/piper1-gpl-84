@@ -117,8 +117,9 @@ def test_dual_duration_requires_sdp():
         )
 
 
-def test_forward_uses_external_hard_alignment_without_calling_mas(monkeypatch):
-    model = _model(dual=True).eval()
+@pytest.mark.parametrize("vits11_mode", ["legacy", "fpn"])
+def test_forward_uses_external_hard_alignment_without_calling_mas(monkeypatch, vits11_mode):
+    model = _model(dual=True, vits11_mode=vits11_mode).eval()
     x = torch.tensor([[1, 2, 3]], dtype=torch.long)
     x_lengths = torch.tensor([3], dtype=torch.long)
     y = torch.randn(1, 5, 6)
