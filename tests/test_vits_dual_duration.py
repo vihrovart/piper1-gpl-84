@@ -9,7 +9,7 @@ def test_synthesizer_forward_accepts_external_hard_alignment():
     assert "hard_alignment" in inspect.signature(SynthesizerTrn.forward).parameters
 
 
-def _model(*, dual: bool = True) -> SynthesizerTrn:
+def _model(*, dual: bool = True, vits11_mode: str = "legacy") -> SynthesizerTrn:
     return SynthesizerTrn(
         n_vocab=32,
         spec_channels=5,
@@ -31,6 +31,8 @@ def _model(*, dual: bool = True) -> SynthesizerTrn:
         gin_channels=0,
         use_sdp=True,
         dual_duration_predictor=dual,
+        vits11_mode=vits11_mode,
+        width_blanks=2,
     )
 
 
@@ -140,3 +142,42 @@ def test_forward_uses_external_hard_alignment_without_calling_mas(monkeypatch):
         )
     assert torch.equal(attn, hard)
     assert attn.sum(2)[0, 0].long().tolist() == durations
+
+
+def test_fpn_mode_adds_only_detachable_frame_prior_parameters():
+    legacy = _model(vits11_mode="legacy")
+    fpn = _model(vits11_mode="fpn")
+    assert legacy.frame_prior is None
+    assert fpn.frame_prior is not None
+    fpn_only = {
+        key for key in fpn.state_dict() if key.startswith("frame_prior.")
+    }
+    assert fpn_only
+    assert not {key for key in legacy.state_dict() if key.startswith("frame_prior.")}
+
+
+def test_fpn_prior_is_frame_level_after_teacher_expansion():
+    model = _model(vits11_mode="fpn").eval()
+    x = torch.tensor([[1, 2, 3]], dtype=torch.long)
+    x_lengths = torch.tensor([3], dtype=torch.long)
+    with torch.no_grad():
+        hidden, token_m, token_logs, _x_mask = model.enc_p(x, x_lengths)
+    hard = torch.zeros(1, 1, 6, 3)
+    hard[0, 0, 0:1, 0] = 1
+    hard[0, 0, 1:4, 1] = 1
+    hard[0, 0, 4:6, 2] = 1
+    frame_mask = torch.ones(1, 1, 6)
+    with torch.no_grad():
+        frame_m, frame_logs = model.expand_prior(
+            hidden, token_m, token_logs, hard, frame_mask
+        )
+    assert frame_m.shape == (1, model.inter_channels, 6)
+    assert frame_logs.shape == (1, model.inter_channels, 6)
+
+
+def test_cp_mode_forces_real_inference_blank_width():
+    model = _model(vits11_mode="cp").eval()
+    predicted = torch.tensor([[[5.0, 9.0, 4.0, 7.0, 3.0]]])
+    ids = torch.tensor([[1, 0, 14, 0, 2]])
+    actual = model.apply_duration_contract(predicted, ids)
+    assert actual.tolist() == [[[5.0, 2.0, 4.0, 2.0, 3.0]]]
