@@ -424,8 +424,10 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
         return
     if epoch % model.hparams.posterior_reconstruction_every_n_epochs:
         return
-    output_dir = epoch_dir / "diagnostics"
-    output_dir.mkdir(exist_ok=True)
+    # CIFS can report FileExistsError for a stale directory after a container
+    # restart at the same epoch. Global step makes a diagnostic attempt unique.
+    output_dir = epoch_dir / f"diagnostics-step-{model.global_step:08d}"
+    output_dir.mkdir(parents=True, exist_ok=False)
     records = []
     for index, utterance in enumerate(model.trainer.datamodule.test_dataset):
         phonemes = utterance.phoneme_ids.unsqueeze(0).to(model.device)

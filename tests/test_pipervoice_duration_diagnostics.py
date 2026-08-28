@@ -7,6 +7,7 @@ import torch
 from piper.train.pipervoice.diagnostics import (
     _duration_trace,
     _write_duration_json,
+    _write_reconstructions,
 )
 from piper.train.vits.models import SynthesizerTrn
 
@@ -171,3 +172,21 @@ def test_duration_trace_separates_external_teacher_from_shadow_mas(monkeypatch):
     assert trace["mas"]["frames"] == [2, 1, 3]
     assert trace["tokens"][1]["teacher_frames"] == 3
     assert trace["tokens"][1]["mas_frames"] == 1
+
+
+def test_reconstructions_use_unique_global_step_directory(tmp_path):
+    model = SimpleNamespace(
+        current_epoch=10,
+        global_step=6160,
+        hparams=SimpleNamespace(
+            posterior_reconstruction_test=True,
+            posterior_reconstruction_every_n_epochs=10,
+        ),
+        trainer=SimpleNamespace(datamodule=SimpleNamespace(test_dataset=[])),
+    )
+    epoch_dir = tmp_path / "epoch_0010"
+    (epoch_dir / "diagnostics").mkdir(parents=True)
+
+    _write_reconstructions(model, 10, epoch_dir)
+
+    assert (epoch_dir / "diagnostics-step-00006160" / "manifest.json").exists()
