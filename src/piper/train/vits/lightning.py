@@ -65,6 +65,8 @@ class VitsModel(L.LightningModule):
         use_text_features: bool = False,
         dual_duration_predictor: bool = False,
         sdp_ratio: float = 0.0,
+        vits11_mode: str = "legacy",
+        width_blanks: int = 2,
         segment_size: int = 8192,
         # Multi-Resolution STFT Discriminator (UnivNet/Vocos-style). Training-
         # only: sharpens spectral detail the period discriminators miss, at
@@ -170,6 +172,8 @@ class VitsModel(L.LightningModule):
             use_sdp=self.hparams.use_sdp,
             use_text_features=self.hparams.use_text_features,
             dual_duration_predictor=self.hparams.dual_duration_predictor,
+            vits11_mode=self.hparams.vits11_mode,
+            width_blanks=self.hparams.width_blanks,
         )
         self.model_d = MultiPeriodDiscriminator(
             use_spectral_norm=self.hparams.use_spectral_norm

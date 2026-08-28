@@ -12,10 +12,15 @@ from typing import Sequence
 
 import torch
 
-LEGACY_MODE = "legacy"
-FPN_MODE = "fpn"
-CONTROLLED_BLANK_MODE = "cp"
-SUPPORTED_VITS11_MODES = frozenset({LEGACY_MODE, FPN_MODE, CONTROLLED_BLANK_MODE})
+from piper.train.vits.vits11_modes import (
+    CONTROLLED_BLANK_MODE,
+    FPN_MODE,
+    LEGACY_MODE,
+    SUPPORTED_VITS11_MODES,
+    enforce_inference_blank_width,
+    validate_vits11_mode,
+)
+
 PAD = "_"
 
 
@@ -32,19 +37,6 @@ class BlankDonation:
     right_semantic_index: int
     donor_semantic_index: int
     frames: int
-
-
-def validate_vits11_mode(mode: str, width_blanks: int) -> tuple[str, int]:
-    """Normalize and validate the public VITS1.1 experiment mode."""
-    normalized = str(mode).strip().lower()
-    if normalized not in SUPPORTED_VITS11_MODES:
-        raise ValueError(
-            f"vits11_mode must be one of {sorted(SUPPORTED_VITS11_MODES)!r}, got {mode!r}"
-        )
-    width = int(width_blanks)
-    if width < 1:
-        raise ValueError("width_blanks must be >= 1")
-    return normalized, width
 
 
 def semantic_token_indices(tokens: Sequence[object]) -> tuple[int, ...]:
@@ -179,24 +171,3 @@ def project_controlled_blanks(
         raise ControlledBlankProjectionError("controlled blank width contract was violated")
 
     return full_durations, _build_attention(full_durations), tuple(donations)
-
-
-def enforce_inference_blank_width(
-    durations: torch.Tensor,
-    phoneme_ids: torch.Tensor,
-    *,
-    width_blanks: int,
-    blank_id: int = 0,
-) -> torch.Tensor:
-    """Force canonical blank positions to the configured width at inference.
-
-    Phone/boundary durations are left untouched.  They were trained against the
-    donor-adjusted external teacher, so adding no extra compensation here is
-    intentional: the fixed blank frames are already represented in their targets.
-    """
-    width = int(width_blanks)
-    if width < 1:
-        raise ValueError("width_blanks must be >= 1")
-    blank_mask = phoneme_ids.eq(int(blank_id)).unsqueeze(1)
-    fixed = torch.full_like(durations, width)
-    return torch.where(blank_mask, fixed, durations)

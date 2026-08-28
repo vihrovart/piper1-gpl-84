@@ -9,6 +9,13 @@ from torch.nn.utils import remove_weight_norm, spectral_norm, weight_norm
 
 from . import attentions, commons, modules
 from .commons import get_padding, init_weights
+from .frame_prior import FramePriorNetwork
+from .vits11_modes import (
+    CONTROLLED_BLANK_MODE,
+    FPN_MODE,
+    enforce_inference_blank_width,
+    validate_vits11_mode,
+)
 
 
 class StochasticDurationPredictor(nn.Module):
@@ -685,6 +692,8 @@ class SynthesizerTrn(nn.Module):
         use_sdp: bool = True,
         use_text_features: bool = False,
         dual_duration_predictor: bool = False,
+        vits11_mode: str = "legacy",
+        width_blanks: int = 2,
     ):
 
         super().__init__()
@@ -710,6 +719,9 @@ class SynthesizerTrn(nn.Module):
         self.use_sdp = use_sdp
         self.use_text_features = use_text_features
         self.dual_duration_predictor = dual_duration_predictor
+        self.vits11_mode, self.width_blanks = validate_vits11_mode(
+            vits11_mode, width_blanks
+        )
         if self.dual_duration_predictor and not self.use_sdp:
             raise ValueError("dual_duration_predictor requires use_sdp=True")
         self._last_duration_losses: dict[str, torch.Tensor] = {}
@@ -725,6 +737,17 @@ class SynthesizerTrn(nn.Module):
             p_dropout,
             use_text_features=use_text_features,
         )
+        self.frame_prior: typing.Optional[FramePriorNetwork] = None
+        if self.vits11_mode == FPN_MODE:
+            self.frame_prior = FramePriorNetwork(
+                hidden_channels=hidden_channels,
+                out_channels=inter_channels,
+                filter_channels=filter_channels,
+                n_heads=n_heads,
+                n_layers=n_layers,
+                kernel_size=kernel_size,
+                p_dropout=p_dropout,
+            )
         self.dec = Generator(
             inter_channels,
             resblock,
@@ -772,6 +795,36 @@ class SynthesizerTrn(nn.Module):
 
         # Optional piperVoice extension, attached after construction when enabled.
         self.decoder_latent_augmentation: typing.Optional[nn.Module] = None
+
+    def expand_prior(
+        self,
+        token_hidden,
+        token_m_p,
+        token_logs_p,
+        attn,
+        frame_mask,
+    ):
+        """Expand/refine token prior statistics according to the active mode."""
+        if self.frame_prior is not None:
+            return self.frame_prior(token_hidden, attn, frame_mask)
+        m_p = torch.matmul(
+            attn.squeeze(1), token_m_p.transpose(1, 2)
+        ).transpose(1, 2)
+        logs_p = torch.matmul(
+            attn.squeeze(1), token_logs_p.transpose(1, 2)
+        ).transpose(1, 2)
+        return m_p, logs_p
+
+    def apply_duration_contract(self, durations, phoneme_ids):
+        """Apply inference-only fixed blank widths for controlled-blank mode."""
+        if self.vits11_mode != CONTROLLED_BLANK_MODE:
+            return durations
+        return enforce_inference_blank_width(
+            durations,
+            phoneme_ids,
+            width_blanks=self.width_blanks,
+            blank_id=0,
+        )
 
     def forward(
         self,
@@ -873,9 +926,8 @@ class SynthesizerTrn(nn.Module):
             )  # for averaging
             self._last_duration_losses["det"] = l_length
 
-        # expand prior
-        m_p = torch.matmul(attn.squeeze(1), m_p.transpose(1, 2)).transpose(1, 2)
-        logs_p = torch.matmul(attn.squeeze(1), logs_p.transpose(1, 2)).transpose(1, 2)
+        # Expand/refine the text prior only after the teacher alignment is known.
+        m_p, logs_p = self.expand_prior(x, m_p, logs_p, attn, y_mask)
 
         z_dec = (
             self.decoder_latent_augmentation(z_kl, m_q, y_mask)
@@ -931,6 +983,7 @@ class SynthesizerTrn(nn.Module):
         stress_ids=None,
         word_position_ids=None,
     ):
+        phoneme_ids = x
         x, m_p, logs_p, x_mask = self.enc_p(
             x,
             x_lengths,
@@ -959,6 +1012,7 @@ class SynthesizerTrn(nn.Module):
             logw = logw_sdp * sdp_ratio + logw_det * (1.0 - sdp_ratio)
         w = torch.exp(logw) * x_mask * length_scale
         w_ceil = torch.ceil(w)
+        w_ceil = self.apply_duration_contract(w_ceil, phoneme_ids)
         y_lengths = torch.clamp_min(torch.sum(w_ceil, [1, 2]), 1).long()
         y_mask = torch.unsqueeze(
             commons.sequence_mask(y_lengths, y_lengths.max()), 1
@@ -966,12 +1020,7 @@ class SynthesizerTrn(nn.Module):
         attn_mask = torch.unsqueeze(x_mask, 2) * torch.unsqueeze(y_mask, -1)
         attn = commons.generate_path(w_ceil, attn_mask)
 
-        m_p = torch.matmul(attn.squeeze(1), m_p.transpose(1, 2)).transpose(
-            1, 2
-        )  # [b, t', t], [b, t, d] -> [b, d, t']
-        logs_p = torch.matmul(attn.squeeze(1), logs_p.transpose(1, 2)).transpose(
-            1, 2
-        )  # [b, t', t], [b, t, d] -> [b, d, t']
+        m_p, logs_p = self.expand_prior(x, m_p, logs_p, attn, y_mask)
 
         z_p = m_p + torch.randn_like(m_p) * torch.exp(logs_p) * noise_scale
         z = self.flow(z_p, y_mask, g=g, reverse=True)
