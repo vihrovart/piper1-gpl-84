@@ -141,6 +141,16 @@ def _duration_trace(
             + logw_det * (1.0 - float(sdp_ratio))
         )
         blend_frames = _duration_frames_from_logw(blend_logw, x_mask)
+    blend_frames = (
+        model.model_g.apply_duration_contract(
+            blend_frames.to(model.device).view(1, 1, -1), phonemes
+        )
+        .squeeze(0)
+        .squeeze(0)
+        .detach()
+        .cpu()
+        .long()
+    )
 
     teacher_frames = None
     if oracle_attn is not None:
@@ -484,18 +494,19 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
                         word_position_ids=word_position_ids,
                         hard_alignment=None,
                     )
-            _x, prior_mean, prior_logs, _prior_mask = model.model_g.enc_p(
+            prior_hidden, prior_mean, prior_logs, _prior_mask = model.model_g.enc_p(
                 phonemes,
                 phoneme_lengths,
                 stress_ids=stress_ids,
                 word_position_ids=word_position_ids,
             )
-            oracle_prior_mean = torch.matmul(
-                oracle_attn.squeeze(1), prior_mean.transpose(1, 2)
-            ).transpose(1, 2)
-            oracle_prior_logs = torch.matmul(
-                oracle_attn.squeeze(1), prior_logs.transpose(1, 2)
-            ).transpose(1, 2)
+            oracle_prior_mean, oracle_prior_logs = model.model_g.expand_prior(
+                prior_hidden,
+                prior_mean,
+                prior_logs,
+                oracle_attn,
+                oracle_mask,
+            )
             oracle_z = model.model_g.flow(
                 oracle_prior_mean, oracle_mask, g=speaker_embedding, reverse=True
             )

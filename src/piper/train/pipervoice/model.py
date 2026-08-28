@@ -220,6 +220,7 @@ class PiperVoiceVitsModel(VitsModel):
         checkpoint["piperVoice_model_layout"] = {
             "use_mrd": self.model_mrd is not None,
             "dual_duration_predictor": self.model_g.dp_det is not None,
+            "vits11_mode": self.model_g.vits11_mode,
         }
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
@@ -244,6 +245,18 @@ class PiperVoiceVitsModel(VitsModel):
         if source_dual_dp is None:
             source_dual_dp = any(key.startswith("model_g.dp_det.") for key in state_dict)
         target_dual_dp = self.model_g.dp_det is not None
+        source_vits11_mode = (
+            source_layout.get("vits11_mode")
+            if isinstance(source_layout, dict)
+            else None
+        )
+        if source_vits11_mode is None:
+            source_vits11_mode = (
+                "fpn"
+                if any(key.startswith("model_g.frame_prior.") for key in state_dict)
+                else "legacy"
+            )
+        target_vits11_mode = self.model_g.vits11_mode
 
         topology_changed = False
         current_state = self.state_dict()
@@ -270,22 +283,42 @@ class PiperVoiceVitsModel(VitsModel):
                     if key.startswith("model_g.dp_det."):
                         state_dict.pop(key)
 
+        source_has_fpn = source_vits11_mode == "fpn"
+        target_has_fpn = self.model_g.frame_prior is not None
+        if source_has_fpn != target_has_fpn:
+            topology_changed = True
+            if target_has_fpn:
+                for key, value in current_state.items():
+                    if key.startswith("model_g.frame_prior."):
+                        state_dict.setdefault(key, value)
+            else:
+                for key in tuple(state_dict):
+                    if key.startswith("model_g.frame_prior."):
+                        state_dict.pop(key)
+
         if topology_changed:
             checkpoint["optimizer_states"] = []
             checkpoint["lr_schedulers"] = []
             _LOGGER.warning(
-                "[resume] Model topology changed (MRD %s->%s, dual-DP %s->%s); "
+                "[resume] Model topology changed (MRD %s->%s, dual-DP %s->%s, "
+                "VITS1.1 %s->%s); "
                 "reset optimizer and scheduler state.",
                 source_use_mrd,
                 target_use_mrd,
                 source_dual_dp,
                 target_dual_dp,
+                source_vits11_mode,
+                target_vits11_mode,
             )
 
     def _apply_module_freezes(self) -> None:
         """Freeze requested generator modules and all configured discriminators."""
         targets = {
-            "enc_p": (self.model_g.enc_p,),
+            "enc_p": tuple(
+                module
+                for module in (self.model_g.enc_p, self.model_g.frame_prior)
+                if module is not None
+            ),
             "dp": tuple(
                 module
                 for module in (self.model_g.dp, self.model_g.dp_det)
@@ -334,7 +367,11 @@ class PiperVoiceVitsModel(VitsModel):
     def _generator_param_groups(self) -> list[dict]:
         """Build stable, named generator optimizer groups."""
         targets = {
-            "enc_p": self.model_g.enc_p,
+            "enc_p": tuple(
+                module
+                for module in (self.model_g.enc_p, self.model_g.frame_prior)
+                if module is not None
+            ),
             "dp": (self.model_g.dp, self.model_g.dp_det),
             "enc_q": self.model_g.enc_q,
             "flow": self.model_g.flow,
