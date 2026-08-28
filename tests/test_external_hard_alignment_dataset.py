@@ -59,3 +59,31 @@ def test_collate_rejects_alignment_that_disagrees_with_cached_durations(tmp_path
         assert "exactly one alignment owner" in str(exc) or "column sums" in str(exc)
     else:
         raise AssertionError("invalid external alignment was accepted")
+
+
+def test_collate_accepts_zero_duration_structural_alignment_owner(tmp_path):
+    utterance = VitsDataset([_cached(tmp_path)])[0]
+    assert utterance.external_durations is not None
+    assert utterance.hard_alignment is not None
+    utterance.external_durations[0] = 0
+    utterance.external_durations[1] = 4
+    utterance.hard_alignment[:, 0] = 0
+    utterance.hard_alignment[0, 1] = 1
+
+    batch = UtteranceCollate(False, 8192)([utterance])
+
+    assert batch.external_durations is not None
+    assert batch.external_durations[0, 0, :3].tolist() == [0, 4, 2]
+
+
+def test_collate_rejects_negative_external_duration(tmp_path):
+    utterance = VitsDataset([_cached(tmp_path)])[0]
+    assert utterance.external_durations is not None
+    utterance.external_durations[0] = -1
+
+    try:
+        UtteranceCollate(False, 8192)([utterance])
+    except ValueError as exc:
+        assert "non-negative" in str(exc)
+    else:
+        raise AssertionError("negative external duration was accepted")

@@ -724,8 +724,13 @@ class UtteranceCollate:
                 if tuple(utt.external_durations.shape) != (phoneme_length,):
                     raise ValueError("external durations must match phoneme_ids length")
                 durations = utt.external_durations.long()
-                if torch.any(durations <= 0):
-                    raise ValueError("external alignment durations must be positive")
+                # Adaptive controlled-blank CP may move the final acoustic
+                # frame from a structural token (BOS/EOS/space/punctuation)
+                # into a synthetic blank. Structural positions may therefore
+                # have zero frames; hard-attention column sums below enforce
+                # that they never own acoustic frames accidentally.
+                if torch.any(durations < 0):
+                    raise ValueError("external alignment durations must be non-negative")
                 if int(durations.sum().item()) != spec_length:
                     raise ValueError("external durations must sum to spectrogram length")
                 attn = utt.hard_alignment.float()
