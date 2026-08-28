@@ -259,7 +259,7 @@ def _sample_fingerprint(
     model_fingerprint: str,
     sample_rate: int,
     hop_length: int,
-    vits11_mode: str,
+    teacher_projection: str,
     width_blanks: int,
 ) -> str:
     payload = {
@@ -271,8 +271,8 @@ def _sample_fingerprint(
         "sample_rate": sample_rate,
         "hop_length": hop_length,
         "model_fingerprint": model_fingerprint,
-        "vits11_mode": vits11_mode,
-        "width_blanks": width_blanks,
+        "teacher_projection": teacher_projection,
+        "width_blanks": width_blanks if teacher_projection == CONTROLLED_BLANK_MODE else None,
     }
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -652,6 +652,11 @@ def build_external_mfa_cache(
     if dataset_type != DatasetType.PHONEME_FEATURES:
         raise ValueError("external MFA requires dataset_type=phoneme_features")
     vits11_mode, width_blanks = validate_vits11_mode(vits11_mode, width_blanks)
+    teacher_projection = (
+        CONTROLLED_BLANK_MODE
+        if vits11_mode == CONTROLLED_BLANK_MODE
+        else "semantic"
+    )
     source_cache_dir = Path(source_cache_dir)
     mfa_cache_dir.mkdir(parents=True, exist_ok=True)
     model_path = Path(model_path)
@@ -683,7 +688,7 @@ def build_external_mfa_cache(
                     model_fingerprint=model_fingerprint,
                     sample_rate=sample_rate,
                     hop_length=hop_length,
-                    vits11_mode=vits11_mode,
+                    teacher_projection=teacher_projection,
                     width_blanks=width_blanks,
                 )
                 paths = _cache_paths(mfa_cache_dir, job.cache_id)
@@ -788,8 +793,12 @@ def build_external_mfa_cache(
                     meta = {
                         "schema_version": SCHEMA_VERSION,
                         "source": "mfa",
-                        "vits11_mode": vits11_mode,
-                        "width_blanks": width_blanks,
+                        "teacher_projection": teacher_projection,
+                        "width_blanks": (
+                            width_blanks
+                            if teacher_projection == CONTROLLED_BLANK_MODE
+                            else None
+                        ),
                         "fingerprint": fingerprints[cache_id],
                         "model_fingerprint": model_fingerprint,
                         "phone_map_version": PHONE_MAP_VERSION,
@@ -835,8 +844,10 @@ def build_external_mfa_cache(
         "aligned": aligned,
         "invalid": len(invalid),
         "invalid_samples": invalid,
-        "vits11_mode": vits11_mode,
-        "width_blanks": width_blanks,
+        "teacher_projection": teacher_projection,
+        "width_blanks": (
+            width_blanks if teacher_projection == CONTROLLED_BLANK_MODE else None
+        ),
     }
     (mfa_cache_dir / "external_mfa_summary.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8"

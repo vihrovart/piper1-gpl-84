@@ -65,6 +65,9 @@ class PiperVoiceVitsDataModule(VitsDataModule):
             vits11_mode, width_blanks
         )
         expected_blanks = self.vits11_mode == CONTROLLED_BLANK_MODE
+        self.teacher_projection = (
+            CONTROLLED_BLANK_MODE if expected_blanks else "semantic"
+        )
         if self.external_mfa and self.intersperse_blank != expected_blanks:
             raise ValueError(
                 f"external_mfa vits11_mode={self.vits11_mode!r} requires "
@@ -190,8 +193,12 @@ class PiperVoiceVitsDataModule(VitsDataModule):
                             missing_cache += 1
                             continue
                         if (
-                            str(meta.get("vits11_mode", "legacy")) != self.vits11_mode
-                            or int(meta.get("width_blanks", 2)) != self.width_blanks
+                            str(meta.get("teacher_projection", "semantic"))
+                            != self.teacher_projection
+                            or (
+                                self.teacher_projection == CONTROLLED_BLANK_MODE
+                                and int(meta.get("width_blanks", -1)) != self.width_blanks
+                            )
                         ):
                             missing_cache += 1
                             continue
