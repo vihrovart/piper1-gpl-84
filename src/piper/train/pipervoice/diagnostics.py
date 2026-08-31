@@ -80,6 +80,95 @@ def _duration_ms(frames: torch.Tensor, *, hop_length: int, sample_rate: int) -> 
     return [round(float(value) * frame_ms, 4) for value in frames.tolist()]
 
 
+def _space1_durations(
+    durations: torch.LongTensor, symbols: list[str] | tuple[str, ...] | None
+) -> torch.LongTensor:
+    """Force only ordinary V4 space tokens to one acoustic frame.
+
+    The phoneme ID ``0`` is also used by non-space structural states in some
+    V4 maps, so diagnostics deliberately use the compiled token symbol rather
+    than the numeric ID to avoid changing their timing.
+    """
+    if symbols is None:
+        raise ValueError("space-one diagnostics require unambiguous V4 symbols")
+    if durations.ndim != 3 or durations.size(0) != 1 or durations.size(1) != 1:
+        raise ValueError("durations must have shape [1, 1, text_positions]")
+    if len(symbols) != durations.size(2):
+        raise ValueError("symbols must match duration text positions")
+    forced = durations.clone()
+    for index, symbol in enumerate(symbols):
+        if symbol == " ":
+            forced[0, 0, index] = 1
+    return forced
+
+
+def _predicted_durations(
+    model,
+    phonemes: torch.Tensor,
+    phoneme_lengths: torch.Tensor,
+    *,
+    speaker_id: torch.Tensor | None,
+    stress_ids: torch.Tensor | None,
+    word_position_ids: torch.Tensor | None,
+    noise_scale_w: float,
+) -> torch.LongTensor:
+    """Compute the exact duration path selected by regular VITS inference."""
+    speaker_embedding = (
+        model.model_g.emb_g(speaker_id).unsqueeze(-1)
+        if model.model_g.n_speakers > 1
+        else None
+    )
+    x, _m_p, _logs_p, x_mask = model.model_g.enc_p(
+        phonemes,
+        phoneme_lengths,
+        stress_ids=stress_ids,
+        word_position_ids=word_position_ids,
+    )
+    logw_sdp, logw_det = model.model_g.duration_log_predictions(
+        x, x_mask, g=speaker_embedding, noise_scale_w=noise_scale_w
+    )
+    sdp_ratio = float(getattr(model.hparams, "sdp_ratio", 0.0))
+    logw = logw_sdp if logw_det is None else (
+        logw_sdp * sdp_ratio + logw_det * (1.0 - sdp_ratio)
+    )
+    durations = torch.ceil(torch.exp(logw) * x_mask)
+    return model.model_g.apply_duration_contract(durations, phonemes).long()
+
+
+def _oracle_durations(oracle_attn: torch.Tensor) -> torch.LongTensor:
+    """Extract exact per-token frames from an MFA/MAS hard alignment."""
+    if oracle_attn.ndim != 4 or oracle_attn.size(1) != 1:
+        raise ValueError("oracle_attn must have shape [batch, 1, frames, tokens]")
+    return oracle_attn.sum(dim=2).round().to(dtype=torch.long)
+
+
+def _infer_diagnostic(
+    model,
+    phonemes: torch.Tensor,
+    phoneme_lengths: torch.Tensor,
+    *,
+    speaker_id: torch.Tensor | None,
+    stress_ids: torch.Tensor | None,
+    word_position_ids: torch.Tensor | None,
+    noise_scale: float,
+    noise_scale_w: float,
+    force_durations: torch.LongTensor,
+) -> torch.Tensor:
+    """Run one diagnostic inference path with fixed token durations."""
+    audio, _attn, _mask, _latent = model.model_g.infer(
+        phonemes,
+        phoneme_lengths,
+        sid=speaker_id,
+        noise_scale=noise_scale,
+        length_scale=1.0,
+        noise_scale_w=noise_scale_w,
+        stress_ids=stress_ids,
+        word_position_ids=word_position_ids,
+        force_durations=force_durations,
+    )
+    return audio
+
+
 def _cumulative_boundaries(frames: torch.Tensor) -> list[int]:
     """Return cumulative frame boundaries including the zero origin."""
     values = [0]
@@ -328,7 +417,7 @@ def _probe_inputs(model, text: str):
 
 
 def _write_test_audio(model, epoch_dir: Path) -> None:
-    """Write normal text-inference WAVs for the fixed test utterances."""
+    """Write regular and H/I/J text-inference WAVs for fixed test utterances."""
     for index, utterance in enumerate(model.trainer.datamodule.test_dataset):
         text = utterance.phoneme_ids.unsqueeze(0).to(model.device)
         lengths = torch.LongTensor([len(utterance.phoneme_ids)]).to(model.device)
@@ -352,7 +441,80 @@ def _write_test_audio(model, epoch_dir: Path) -> None:
                 stress_ids=stress_ids,
                 word_position_ids=word_position_ids,
             )
-        save_wav(normalize_audio(audio), epoch_dir / f"{index}_{_safe_name(utterance.text or str(index))}.wav", model.hparams.sample_rate)
+            symbols = _reverse_symbols(model, text)
+            zero_space1 = _space1_durations(
+                _predicted_durations(
+                    model,
+                    text,
+                    lengths,
+                    speaker_id=speaker_id,
+                    stress_ids=stress_ids,
+                    word_position_ids=word_position_ids,
+                    noise_scale_w=0.0,
+                ),
+                symbols,
+            )
+            default_space1 = _space1_durations(
+                _predicted_durations(
+                    model,
+                    text,
+                    lengths,
+                    speaker_id=speaker_id,
+                    stress_ids=stress_ids,
+                    word_position_ids=word_position_ids,
+                    noise_scale_w=0.8,
+                ),
+                symbols,
+            )
+            h_audio = _infer_diagnostic(
+                model,
+                text,
+                lengths,
+                speaker_id=speaker_id,
+                stress_ids=stress_ids,
+                word_position_ids=word_position_ids,
+                noise_scale=0.0,
+                noise_scale_w=0.0,
+                force_durations=zero_space1,
+            )
+            with _fixed_rng(model, _DIAGNOSTIC_SEEDS[0]):
+                i_audio = _infer_diagnostic(
+                    model,
+                    text,
+                    lengths,
+                    speaker_id=speaker_id,
+                    stress_ids=stress_ids,
+                    word_position_ids=word_position_ids,
+                    noise_scale=0.667,
+                    noise_scale_w=0.8,
+                    force_durations=default_space1,
+                )
+
+            cached_teacher_attn = (
+                utterance.hard_alignment.unsqueeze(0).unsqueeze(0).to(model.device)
+                if utterance.hard_alignment is not None
+                else None
+            )
+            if cached_teacher_attn is None:
+                raise RuntimeError("J_oracle_default requires cached external MFA alignment")
+            j_durations = _oracle_durations(cached_teacher_attn)
+            with _fixed_rng(model, _DIAGNOSTIC_SEEDS[0]):
+                j_audio = _infer_diagnostic(
+                    model,
+                    text,
+                    lengths,
+                    speaker_id=speaker_id,
+                    stress_ids=stress_ids,
+                    word_position_ids=word_position_ids,
+                    noise_scale=0.667,
+                    noise_scale_w=0.8,
+                    force_durations=j_durations,
+                )
+        stem = f"{index}_{_safe_name(utterance.text or str(index))}"
+        save_wav(normalize_audio(audio), epoch_dir / f"{stem}.wav", model.hparams.sample_rate)
+        save_wav(normalize_audio(h_audio), epoch_dir / f"{stem}_H_space1_zero.wav", model.hparams.sample_rate)
+        save_wav(normalize_audio(i_audio), epoch_dir / f"{stem}_I_space1_default.wav", model.hparams.sample_rate)
+        save_wav(normalize_audio(j_audio), epoch_dir / f"{stem}_J_oracle_default.wav", model.hparams.sample_rate)
 
 
 def _write_probes(model, epoch: int, epoch_dir: Path) -> None:
@@ -419,7 +581,7 @@ def _write_probes(model, epoch: int, epoch_dir: Path) -> None:
 
 
 def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
-    """Write deterministic A-G VITS path diagnostics for held-out utterances."""
+    """Write deterministic A-J VITS path diagnostics for held-out utterances."""
     if not model.hparams.posterior_reconstruction_test:
         return
     if epoch % model.hparams.posterior_reconstruction_every_n_epochs:
@@ -539,6 +701,65 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
                         word_position_ids=word_position_ids,
                     )
                 default_audios[f"G_full_default_seed_{seed}"] = default_audio
+            symbols = _reverse_symbols(model, phonemes)
+            zero_space1 = _space1_durations(
+                _predicted_durations(
+                    model,
+                    phonemes,
+                    phoneme_lengths,
+                    speaker_id=speaker_id,
+                    stress_ids=stress_ids,
+                    word_position_ids=word_position_ids,
+                    noise_scale_w=0.0,
+                ),
+                symbols,
+            )
+            default_space1 = _space1_durations(
+                _predicted_durations(
+                    model,
+                    phonemes,
+                    phoneme_lengths,
+                    speaker_id=speaker_id,
+                    stress_ids=stress_ids,
+                    word_position_ids=word_position_ids,
+                    noise_scale_w=0.8,
+                ),
+                symbols,
+            )
+            h_space1_zero_audio = _infer_diagnostic(
+                model,
+                phonemes,
+                phoneme_lengths,
+                speaker_id=speaker_id,
+                stress_ids=stress_ids,
+                word_position_ids=word_position_ids,
+                noise_scale=0.0,
+                noise_scale_w=0.0,
+                force_durations=zero_space1,
+            )
+            with _fixed_rng(model, _DIAGNOSTIC_SEEDS[0]):
+                i_space1_default_audio = _infer_diagnostic(
+                    model,
+                    phonemes,
+                    phoneme_lengths,
+                    speaker_id=speaker_id,
+                    stress_ids=stress_ids,
+                    word_position_ids=word_position_ids,
+                    noise_scale=0.667,
+                    noise_scale_w=0.8,
+                    force_durations=default_space1,
+                )
+                j_oracle_default_audio = _infer_diagnostic(
+                    model,
+                    phonemes,
+                    phoneme_lengths,
+                    speaker_id=speaker_id,
+                    stress_ids=stress_ids,
+                    word_position_ids=word_position_ids,
+                    noise_scale=0.667,
+                    noise_scale_w=0.8,
+                    force_durations=_oracle_durations(oracle_attn),
+                )
         target_audio = utterance.audio_norm.to(model.device)
         target_length = target_audio.shape[-1]
         posterior_audio = posterior_audio[..., :target_length]
@@ -567,6 +788,9 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
             "E_oracle_duration": oracle_duration_audio,
             "F_full_zero_noise": full_zero_audio,
             **default_audios,
+            "H_space1_zero": h_space1_zero_audio,
+            "I_space1_default": i_space1_default_audio,
+            "J_oracle_default": j_oracle_default_audio,
         }
         files = {}
         for name, audio in outputs.items():
@@ -609,6 +833,21 @@ def _write_reconstructions(model, epoch: int, epoch_dir: Path) -> None:
                 "scales": {
                     "F_full_zero_noise": {"noise_scale": 0.0, "noise_scale_w": 0.0},
                     "G_full_default": {"noise_scale": 0.667, "noise_scale_w": 0.8},
+                    "H_space1_zero": {
+                        "noise_scale": 0.0,
+                        "noise_scale_w": 0.0,
+                        "space_frames": 1,
+                    },
+                    "I_space1_default": {
+                        "noise_scale": 0.667,
+                        "noise_scale_w": 0.8,
+                        "space_frames": 1,
+                    },
+                    "J_oracle_default": {
+                        "noise_scale": 0.667,
+                        "noise_scale_w": 0.8,
+                        "timing": teacher_source,
+                    },
                 },
                 "flow_round_trip": {
                     "masked_mse": float(masked_difference.square().mean().item()),

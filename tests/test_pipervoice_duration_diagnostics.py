@@ -6,6 +6,8 @@ import torch
 
 from piper.train.pipervoice.diagnostics import (
     _duration_trace,
+    _oracle_durations,
+    _space1_durations,
     _write_duration_json,
     _write_reconstructions,
 )
@@ -190,3 +192,35 @@ def test_reconstructions_use_unique_global_step_directory(tmp_path):
     _write_reconstructions(model, 10, epoch_dir)
 
     assert (epoch_dir / "diagnostics-step-00006160" / "manifest.json").exists()
+
+
+def test_space1_durations_only_changes_ordinary_space_symbols():
+    durations = torch.tensor([[[5, 6, 7, 8]]], dtype=torch.long)
+
+    forced = _space1_durations(durations, ["<bos>", " ", "_", "<eos>"])
+
+    assert forced.tolist() == [[[5, 1, 7, 8]]]
+    assert durations.tolist() == [[[5, 6, 7, 8]]]
+
+
+def test_oracle_durations_extracts_full_token_frame_counts():
+    oracle = torch.zeros((1, 1, 5, 3), dtype=torch.uint8)
+    oracle[0, 0, 0:2, 0] = 1
+    oracle[0, 0, 2:3, 1] = 1
+    oracle[0, 0, 3:5, 2] = 1
+
+    assert _oracle_durations(oracle).tolist() == [[[2, 1, 2]]]
+
+
+def test_infer_accepts_exact_forced_durations():
+    model_g = _model()
+    phonemes = torch.tensor([[1, 2, 3]], dtype=torch.long)
+    lengths = torch.tensor([3], dtype=torch.long)
+    durations = torch.tensor([[[1, 2, 1]]], dtype=torch.long)
+
+    _audio, attn, y_mask, _latent = model_g.infer(
+        phonemes, lengths, noise_scale=0.0, force_durations=durations
+    )
+
+    assert y_mask.shape[2] == 4
+    assert attn.sum(dim=2).long().tolist() == [[[1, 2, 1]]]

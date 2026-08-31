@@ -982,7 +982,15 @@ class SynthesizerTrn(nn.Module):
         max_len=None,
         stress_ids=None,
         word_position_ids=None,
+        force_durations: torch.LongTensor | None = None,
     ):
+        """Synthesize audio, optionally using exact diagnostic token durations.
+
+        ``force_durations`` is an internal diagnostic-only full replacement
+        applied after the regular model duration contract. It is not a
+        production runtime control. It must be shaped ``[B, 1, T_text]`` and
+        contain non-negative whole frame counts.
+        """
         phoneme_ids = x
         x, m_p, logs_p, x_mask = self.enc_p(
             x,
@@ -1013,6 +1021,19 @@ class SynthesizerTrn(nn.Module):
         w = torch.exp(logw) * x_mask * length_scale
         w_ceil = torch.ceil(w)
         w_ceil = self.apply_duration_contract(w_ceil, phoneme_ids)
+        if force_durations is not None:
+            if force_durations.shape != w_ceil.shape:
+                raise ValueError(
+                    "force_durations shape must match predicted durations: "
+                    f"expected {tuple(w_ceil.shape)}, got {tuple(force_durations.shape)}"
+                )
+            if torch.is_floating_point(force_durations) or torch.any(
+                force_durations < 0
+            ):
+                raise ValueError(
+                    "force_durations must contain non-negative integer frame counts"
+                )
+            w_ceil = force_durations.to(device=w_ceil.device, dtype=w_ceil.dtype)
         y_lengths = torch.clamp_min(torch.sum(w_ceil, [1, 2]), 1).long()
         y_mask = torch.unsqueeze(
             commons.sequence_mask(y_lengths, y_lengths.max()), 1
