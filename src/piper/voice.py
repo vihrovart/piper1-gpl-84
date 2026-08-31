@@ -9,7 +9,7 @@ import unicodedata
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional, Sequence, Tuple, Union
+from typing import Any, Iterable, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import onnxruntime
@@ -127,6 +127,7 @@ class PiperVoice:
         espeak_data_dir: Union[str, Path] = ESPEAK_DATA_DIR,
         download_dir: Optional[Union[str, Path]] = None,
         include_alignments: bool = False,
+        duration_overrides: Optional[Mapping[str, Any]] = None,
     ) -> "PiperVoice":
         """
         Load an ONNX model and config.
@@ -139,6 +140,8 @@ class PiperVoice:
         :param include_alignments: If True, patch the model in memory (requires the
             onnx package) so phoneme/audio alignments are available even if the model
             file has not been patched with piper.patch_voice_with_alignment.
+        :param duration_overrides: Optional inference-only duration rules that
+            override inference.duration_overrides from the voice config.
         :return: Voice object.
         """
         if config_path is None:
@@ -147,6 +150,12 @@ class PiperVoice:
 
         with open(config_path, "r", encoding="utf-8") as config_file:
             config_dict = json.load(config_file)
+
+        if duration_overrides is not None:
+            inference = config_dict.setdefault("inference", {})
+            if not isinstance(inference, dict):
+                raise ValueError("voice config inference must be an object")
+            inference["duration_overrides"] = dict(duration_overrides)
 
         providers: list[Union[str, tuple[str, dict[str, Any]]]]
         if use_cuda:
@@ -490,6 +499,13 @@ class PiperVoice:
                 + ", ".join(sorted(missing_inputs))
             )
 
+        supports_duration_overrides = "duration_overrides" in input_names
+        if self.config.duration_overrides and not supports_duration_overrides:
+            raise ValueError(
+                "voice config defines inference.duration_overrides but the ONNX model "
+                "does not expose the duration_overrides input; re-export the checkpoint"
+            )
+
         speaker_id = syn_config.speaker_id
         length_scale = syn_config.length_scale
         noise_scale = syn_config.noise_scale
@@ -518,6 +534,20 @@ class PiperVoice:
             dtype=np.float32,
         )
 
+        duration_overrides_array = np.zeros(
+            (1, 1, phoneme_ids_array.shape[1]), dtype=np.float32
+        )
+        if supports_duration_overrides:
+            for symbol, override in self.config.duration_overrides.items():
+                token_id = int(self.config.phoneme_id_map[symbol][0])
+                frames = override.to_frames(
+                    sample_rate=self.config.sample_rate,
+                    hop_length=self.config.hop_length,
+                )
+                duration_overrides_array[
+                    0, 0, phoneme_ids_array[0] == token_id
+                ] = frames
+
         args = {
             "input": phoneme_ids_array,
             "input_lengths": phoneme_ids_lengths,
@@ -526,6 +556,8 @@ class PiperVoice:
             "scales": scales,
             "sdp_ratio": np.asarray([sdp_ratio], dtype=np.float32),
         }
+        if supports_duration_overrides:
+            args["duration_overrides"] = duration_overrides_array
 
         if self.config.num_speakers <= 1:
             speaker_id = None

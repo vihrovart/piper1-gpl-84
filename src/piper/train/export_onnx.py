@@ -62,6 +62,7 @@ def main() -> None:
         word_position_ids,
         scales,
         sdp_ratio,
+        duration_overrides,
         sid=None,
     ):
         noise_scale = scales[0]
@@ -77,6 +78,7 @@ def main() -> None:
             sid=sid,
             stress_ids=stress_ids,
             word_position_ids=word_position_ids,
+            duration_overrides=duration_overrides,
         )[0].unsqueeze(1)
         return audio
 
@@ -101,6 +103,11 @@ def main() -> None:
     scales = torch.FloatTensor([0.667, 1.0, 0.8])
     # Explicit runtime control. 0.0 = deterministic DP, 1.0 = SDP.
     sdp_ratio = torch.FloatTensor([float(model.hparams.sdp_ratio)])
+    # 0 means "keep the DP prediction". Positive values replace the
+    # post-DP duration with an exact latent-frame count.
+    duration_overrides = torch.zeros(
+        (1, 1, dummy_input_length), dtype=torch.float32
+    )
 
     dummy_input = (
         sequences,
@@ -109,6 +116,7 @@ def main() -> None:
         word_position_ids,
         scales,
         sdp_ratio,
+        duration_overrides,
         sid,
     )
 
@@ -119,6 +127,7 @@ def main() -> None:
         "word_position_ids",
         "scales",
         "sdp_ratio",
+        "duration_overrides",
         "sid",
     ]
     dynamic_axes = {
@@ -126,6 +135,7 @@ def main() -> None:
         "input_lengths": {0: "batch_size"},
         "stress_ids": {0: "batch_size", 1: "phonemes"},
         "word_position_ids": {0: "batch_size", 1: "phonemes"},
+        "duration_overrides": {0: "batch_size", 2: "phonemes"},
         "output": {0: "batch_size", 2: "time"},
     }
 

@@ -982,6 +982,7 @@ class SynthesizerTrn(nn.Module):
         max_len=None,
         stress_ids=None,
         word_position_ids=None,
+        duration_overrides=None,
         force_durations: torch.LongTensor | None = None,
     ):
         """Synthesize audio, optionally using exact diagnostic token durations.
@@ -1021,6 +1022,9 @@ class SynthesizerTrn(nn.Module):
         w = torch.exp(logw) * x_mask * length_scale
         w_ceil = torch.ceil(w)
         w_ceil = self.apply_duration_contract(w_ceil, phoneme_ids)
+        if duration_overrides is not None:
+            duration_overrides = duration_overrides.to(dtype=w_ceil.dtype)
+            w_ceil = torch.where(duration_overrides > 0, duration_overrides, w_ceil)
         if force_durations is not None:
             if force_durations.shape != w_ceil.shape:
                 raise ValueError(

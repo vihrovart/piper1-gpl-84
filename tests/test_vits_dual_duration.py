@@ -182,3 +182,37 @@ def test_cp_mode_forces_real_inference_blank_width():
     ids = torch.tensor([[1, 0, 14, 0, 2]])
     actual = model.apply_duration_contract(predicted, ids)
     assert actual.tolist() == [[[5.0, 2.0, 4.0, 2.0, 3.0]]]
+
+
+def test_runtime_duration_overrides_replace_post_dp_frames(monkeypatch):
+    model = _model(vits11_mode="fpn").eval()
+    x = torch.tensor([[1, 2, 3]], dtype=torch.long)
+    lengths = torch.tensor([3], dtype=torch.long)
+
+    def fake_predictions(encoded, mask, g=None, *, noise_scale_w=0.8):
+        shape = (encoded.size(0), 1, encoded.size(2))
+        return torch.zeros(shape), torch.zeros(shape)
+
+    monkeypatch.setattr(model, "duration_log_predictions", fake_predictions)
+
+    captured = []
+    commons = __import__("piper.train.vits.commons", fromlist=["generate_path"])
+    original_generate_path = commons.generate_path
+
+    def capture_path(duration, mask):
+        captured.append(duration.detach().clone())
+        return original_generate_path(duration, mask)
+
+    monkeypatch.setattr(commons, "generate_path", capture_path)
+    overrides = torch.tensor([[[0.0, 5.0, 0.0]]])
+
+    with torch.no_grad():
+        model.infer(
+            x,
+            lengths,
+            noise_scale=0.0,
+            sdp_ratio=0.0,
+            duration_overrides=overrides,
+        )
+
+    assert captured[-1].tolist() == [[[1.0, 5.0, 1.0]]]

@@ -19,7 +19,12 @@ def test_onnx_export_has_explicit_v4_runtime_inputs():
         for value in node.elts
         if isinstance(value, ast.Constant) and isinstance(value.value, str)
     }
-    assert {"stress_ids", "word_position_ids", "sdp_ratio"} <= literals
+    assert {
+        "stress_ids",
+        "word_position_ids",
+        "sdp_ratio",
+        "duration_overrides",
+    } <= literals
     assert "use_text_features=true" in source
     assert "dual_duration_predictor=true" in source
 
